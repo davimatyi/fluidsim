@@ -5,6 +5,7 @@
 #include "BoxRenderer.hpp"
 #include "OrbitCamera.hpp"
 #include "Shader.hpp"
+#include "Skybox.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -115,6 +116,23 @@ std::string resolveShaderPath(const std::string& filename)
 #endif
     return localPath.string();
 }
+
+std::string resolveAssetPath(const std::string& filename)
+{
+    const std::filesystem::path localPath = std::filesystem::path("assets") / filename;
+    if (std::filesystem::exists(localPath))
+    {
+        return localPath.string();
+    }
+#ifdef FLUIDSIM_SOURCE_ASSETS_DIR
+    const std::filesystem::path sourcePath = std::filesystem::path(FLUIDSIM_SOURCE_ASSETS_DIR) / filename;
+    if (std::filesystem::exists(sourcePath))
+    {
+        return sourcePath.string();
+    }
+#endif
+    return localPath.string();
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -176,6 +194,7 @@ int main(int argc, char** argv)
     glEnable(GL_MULTISAMPLE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
 
     Shader boxShader;
     if (!boxShader.loadFromFiles(resolveShaderPath("box.vert"), resolveShaderPath("box.frag")))
@@ -189,6 +208,26 @@ int main(int argc, char** argv)
     // 2x2x2 container box centered at origin: [-1, 1]^3
     BoxRenderer boxRenderer(glm::vec3(1.0f, 1.0f, 1.0f));
     boxRenderer.init();
+
+    Shader skyboxShader;
+    if (!skyboxShader.loadFromFiles(resolveShaderPath("skybox.vert"), resolveShaderPath("skybox.frag")))
+    {
+        std::cerr << "Failed to load skybox shaders\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    Skybox skybox;
+    const std::string assetsDir = std::filesystem::path(resolveAssetPath("px.png")).parent_path().string();
+    if(!skybox.load(assetsDir))
+    {
+        std::cerr << "Failed to load skybox textures from: " << assetsDir << "\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+    skybox.init();
 
     double previousTime = glfwGetTime();
     int frameCount = 0;
@@ -208,6 +247,7 @@ int main(int argc, char** argv)
         const glm::mat4 projection = state.camera.getProjectionMatrix(aspectRatio);
 
         boxRenderer.render(boxShader, view, projection);
+        skybox.render(skyboxShader, view, projection);
 
         // Hook your fluid particle / surface rendering here
 

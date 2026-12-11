@@ -50,10 +50,14 @@ add_executable(fluidsim
     src/Shader.cpp
     src/OrbitCamera.cpp
     src/BoxRenderer.cpp
+    src/FluidSimulation.cpp
+    src/ParticleRenderer.cpp
+    src/Skybox.cpp
 )
 
 target_include_directories(fluidsim PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/external
 )
 
 target_link_libraries(fluidsim PRIVATE
@@ -79,4 +83,16 @@ add_custom_command(TARGET fluidsim POST_BUILD
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders
         $<TARGET_FILE_DIR:fluidsim>/shaders
     COMMENT "Copying shaders to build output directory"
+)
+
+# Provide fallback assets path
+target_compile_definitions(fluidsim PRIVATE
+    FLUIDSIM_SOURCE_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+)
+
+add_custom_command(TARGET fluidsim POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets
+        $<TARGET_FILE_DIR:fluidsim>/assets
+    COMMENT "Copying assets to build output directory"
 )

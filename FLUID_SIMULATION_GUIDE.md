@@ -1,51 +1,269 @@
-# 3D Fluid Simulation Implementation Guide (SPH in OpenGL)
+# 3D Fluid Simulation Implementation Guide (C++17 & OpenGL 3.3)
 
-This guide walks you through implementing a real-time **3D Smoothed Particle Hydrodynamics (SPH)** fluid simulation inside the OpenGL project that has been set up for you.
+This guide walks you step by step through completing the **Skybox** and building a real-time **3D Smoothed Particle Hydrodynamics (SPH)** fluid simulation on top of the OpenGL 3.3 Core base project.
 
-By following these milestones in order, you will always have a working, visualizable program at every step instead of debugging physics and rendering at the same time.
+Every step tells you **which exact file to edit**, **which `#include` headers you need**, and **why each C++ / OpenGL piece is written that way**, so you can compile and run after every milestone.
 
 ---
 
-## 1. How This Connects to Your Existing Codebase
+## 1. Project Map & Current Status
 
-Your base project already handles windowing, OpenGL 3.3 Core loading, shaders, the container bounding box, and mouse orbit camera controls:
+Before writing code, here is how all files in the repository fit together:
 
-| File | Role | How the Simulation Uses It |
+| File | Status | Responsibility |
 | :--- | :--- | :--- |
-| `src/main.cpp` | Window, input, main loop | Step your simulation with a fixed timestep and call your particle renderer after `boxRenderer.render(...)`. |
-| `src/BoxRenderer.hpp` / `.cpp` | Renders the `[-1, 1]^3` container box & floor grid | Provides `boxRenderer.getMinBounds()` and `boxRenderer.getMaxBounds()` for fluid wall collisions. |
-| `src/Shader.hpp` / `.cpp` | Compiles GLSL shaders and sets uniforms | Reuse this directly to load your new `shaders/particle.vert` and `shaders/particle.frag`. |
-| `src/OrbitCamera.hpp` / `.cpp` | Spherical mouse orbit/pan/zoom camera | Provides `view` and `projection` matrices for your particle shader. |
-| `CMakeLists.txt` | Build configuration | Add your new `.cpp` files to `add_executable(fluidsim ...)`. |
+| `CMakeLists.txt` | Ready | Already includes `src/Skybox.cpp`, `src/FluidSimulation.cpp`, `src/ParticleRenderer.cpp`, `external/` (`glad`, `stb`), and copies `shaders/` + `assets/` to `build/`. |
+| `src/main.cpp` | Base ready | Opens the OpenGL 3.3 window, runs the orbit camera, renders `BoxRenderer`, and provides `resolveShaderPath(...)` + `resolveAssetPath(...)`. |
+| `src/Shader.hpp` / `.cpp` | Ready | Loads, compiles, and links GLSL shaders; provides `use()`, `setInt()`, `setFloat()`, `setVec3()`, `setMat4()`. |
+| `src/OrbitCamera.hpp` / `.cpp` | Ready | Spherical mouse orbit/pan/zoom camera providing `view` and `projection` matrices. |
+| `src/BoxRenderer.hpp` / `.cpp` | Ready | Renders the `[-1, 1]^3` wireframe container + floor grid and exposes `getMinBounds()` / `getMaxBounds()`. |
+| `src/Skybox.hpp` / `.cpp` | In progress | Loads the 6 PNG cubemap faces in `assets/` and draws the skybox backdrop. |
+| `shaders/skybox.vert` / `.frag` | Empty | GLSL shaders for the cubemap skybox. |
+| `src/FluidSimulation.hpp` / `.cpp` | Empty | Particle data, SPH physics solver, spatial grid, and container wall collisions. |
+| `src/ParticleRenderer.hpp` / `.cpp` | Empty | Uploads particle positions/speeds to a dynamic VBO and renders lit 3D sphere impostors. |
+| `shaders/particle.vert` / `.frag` | Empty | GLSL shaders for perspective `GL_POINTS` sphere rendering. |
 
 ---
 
-## 2. Recommended File Additions
+## 2. Milestone 1 — Complete & Verify the Skybox
 
-Create two new modules and a pair of particle shaders:
+You already started `src/Skybox.hpp` and implemented `Skybox::load(...)` in `src/Skybox.cpp`. Let's finish the Skybox first so you can immediately see your `assets/*.png` environment around the 3D box.
 
-```text
-fluidsim/
-├── shaders/
-│   ├── box.vert / box.frag          (existing)
-│   ├── particle.vert                (new)
-│   └── particle.frag                (new)
-└── src/
-    ├── FluidSimulation.hpp / .cpp   (new: particle state & SPH solver)
-    └── ParticleRenderer.hpp / .cpp  (new: dynamic VBO + sphere billboard shader)
-```
+### Step 1.1 — Finish the Class Declaration
+**File to edit:** `src/Skybox.hpp`
 
-In `CMakeLists.txt`, add `src/FluidSimulation.cpp` and `src/ParticleRenderer.cpp` inside `add_executable(fluidsim ...)`.
+Right now `src/Skybox.hpp` only has `bool load(const std::string&);` (and because `class` defaults to `private:` in C++, `main.cpp` wouldn't be able to call `load`!).
 
----
-
-## 3. Milestone 1 — Particle Data, Spawning & Box Collisions
-
-Before writing any fluid pressure math, verify that particles spawn inside `BoxRenderer`'s bounds, fall under gravity, and bounce off the walls.
-
-### 3.1 Particle Struct
+Update `src/Skybox.hpp` to expose the public methods, add a destructor to free OpenGL GPU resources (RAII), and delete copy operations so two `Skybox` objects can't accidentally delete the same OpenGL texture/buffer twice:
 
 ```cpp
+#pragma once
+
+#include <glad/glad.h>
+#include <glm/glm.hpp>
+#include <string>
+
+class Shader; // Forward declaration (avoids including Shader.hpp in every header)
+
+class Skybox
+{
+public:
+    Skybox() = default;
+    ~Skybox();
+
+    // OpenGL handles (VAO/VBO/Texture) shouldn't be shallow-copied
+    Skybox(const Skybox&) = delete;
+    Skybox& operator=(const Skybox&) = delete;
+
+    bool load(const std::string& assetsDir);
+    void init();
+    void render(const Shader& shader, const glm::mat4& view, const glm::mat4& projection) const;
+
+    GLuint getCubemapTexture() const { return cubemapTex_; }
+
+private:
+    GLuint cubemapTex_ = 0;
+    GLuint vao_ = 0;
+    GLuint vbo_ = 0;
+
+    void setupMesh();
+};
+```
+
+> **C++ Note:** Forward-declaring `class Shader;` in the `.hpp` keeps header dependencies minimal. You then `#include "Shader.hpp"` inside `src/Skybox.cpp` where `shader.use()` and `shader.setMat4(...)` are actually called.
+
+---
+
+### Step 1.2 — Add Cube Geometry, Cleanup & Render Logic
+**File to edit:** `src/Skybox.cpp`
+
+Keep your existing `Skybox::load(...)` function, and make three additions in `src/Skybox.cpp`:
+1. Add `#include "Shader.hpp"` at the top (so `render(...)` can call `shader.use()`, `shader.setMat4`, and `shader.setInt`).
+2. Add `~Skybox()` to delete `cubemapTex_`, `vbo_`, and `vao_` if they were created.
+3. Add `init()`, `setupMesh()`, and `render(...)`.
+
+```cpp
+// Add near the top of src/Skybox.cpp (below #include "Skybox.hpp"):
+#include "Shader.hpp"
+
+// Keep your existing Skybox::load(...) function, then add below it:
+
+Skybox::~Skybox()
+{
+    if (cubemapTex_ != 0) glDeleteTextures(1, &cubemapTex_);
+    if (vbo_ != 0) glDeleteBuffers(1, &vbo_);
+    if (vao_ != 0) glDeleteVertexArrays(1, &vao_);
+}
+
+void Skybox::init()
+{
+    setupMesh();
+}
+
+void Skybox::setupMesh()
+{
+    // 36 vertices (6 faces * 2 triangles * 3 vertices) for a unit cube [-1, 1]^3
+    const float skyboxVertices[] = {
+        -1.0f,  1.0f, -1.0f,  -1.0f, -1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
+         1.0f, -1.0f, -1.0f,   1.0f,  1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
+
+        -1.0f, -1.0f,  1.0f,  -1.0f, -1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
+        -1.0f,  1.0f, -1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
+
+         1.0f, -1.0f, -1.0f,   1.0f, -1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
+         1.0f,  1.0f,  1.0f,   1.0f,  1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
+
+        -1.0f, -1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
+         1.0f,  1.0f,  1.0f,   1.0f, -1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
+
+        -1.0f,  1.0f, -1.0f,   1.0f,  1.0f, -1.0f,   1.0f,  1.0f,  1.0f,
+         1.0f,  1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f,  1.0f, -1.0f,
+
+        -1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f, -1.0f,
+         1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f,  1.0f
+    };
+
+    glGenVertexArrays(1, &vao_);
+    glGenBuffers(1, &vbo_);
+
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(skyboxVertices), skyboxVertices, GL_STATIC_DRAW);
+
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+    glEnableVertexAttribArray(0);
+
+    glBindVertexArray(0);
+}
+
+void Skybox::render(const Shader& shader, const glm::mat4& view, const glm::mat4& projection) const
+{
+    // Depth is set to 1.0 in skybox.vert (pos.xyww), so use GL_LEQUAL instead of GL_LESS
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+
+    shader.use();
+    // Strip translation from the view matrix so zooming/panning never moves you closer to the sky
+    shader.setMat4("uView", glm::mat4(glm::mat3(view)));
+    shader.setMat4("uProjection", projection);
+    shader.setInt("uSkybox", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex_);
+
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+    glBindVertexArray(0);
+
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+}
+```
+
+> **Optional cleanup in `Skybox::load(...)`:** If you reload `load(...)` twice or fail halfway through, deleting an old `cubemapTex_` first (or calling `glDeleteTextures(1, &cubemapTex_)` on failure) avoids leaking a texture handle.
+
+---
+
+### Step 1.3 — Write the Skybox Vertex Shader
+**File to edit:** `shaders/skybox.vert`
+
+```glsl
+#version 330 core
+
+layout (location = 0) in vec3 aPos;
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+
+out vec3 vTexDir;
+
+void main()
+{
+    // The 3D vertex position on the unit cube IS the direction vector for sampling the cubemap
+    vTexDir = aPos;
+
+    vec4 pos = uProjection * uView * vec4(aPos, 1.0);
+
+    // Force z = w so after perspective divide (z / w), depth equals 1.0 (the far plane)
+    gl_Position = pos.xyww;
+}
+```
+
+---
+
+### Step 1.4 — Write the Skybox Fragment Shader
+**File to edit:** `shaders/skybox.frag`
+
+```glsl
+#version 330 core
+
+in vec3 vTexDir;
+
+uniform samplerCube uSkybox;
+
+out vec4 FragColor;
+
+void main()
+{
+    FragColor = texture(uSkybox, vTexDir);
+}
+```
+
+---
+
+### Step 1.5 — Wire the Skybox into `main.cpp`
+**File to edit:** `src/main.cpp`
+
+1. Include `"Skybox.hpp"` near line 8 (alongside `"Shader.hpp"`).
+2. Notice `resolveAssetPath(const std::string& filename)` expects a filename inside `assets/` and returns its full path, whereas `Skybox::load(assetsDir)` wants the **directory** path. You can get the directory cleanly by calling `std::filesystem::path(resolveAssetPath("px.png")).parent_path().string()`.
+3. After loading `boxShader` and initializing `boxRenderer` (around line 210), load `skyboxShader` and `skybox`:
+
+```cpp
+Shader skyboxShader;
+if (!skyboxShader.loadFromFiles(resolveShaderPath("skybox.vert"), resolveShaderPath("skybox.frag")))
+{
+    std::cerr << "Failed to load skybox shaders\n";
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 1;
+}
+
+Skybox skybox;
+const std::string assetsDir = std::filesystem::path(resolveAssetPath("px.png")).parent_path().string();
+if (!skybox.load(assetsDir))
+{
+    std::cerr << "Failed to load skybox textures from: " << assetsDir << '\n';
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 1;
+}
+skybox.init();
+```
+
+4. Inside the render loop (right **after** `boxRenderer.render(boxShader, view, projection);` at line 228):
+
+```cpp
+skybox.render(skyboxShader, view, projection);
+```
+
+> **Build & Test Now!** Press `Ctrl+Shift+B` in VS Code (or run `.\run.ps1` in terminal). You should see your 3D wireframe box floating inside the skybox environment, and orbiting with the mouse should smoothly rotate the sky!
+
+---
+
+## 3. Milestone 2 — Particle Data, Gravity & Box Collisions
+
+Now let's build the simulation data structure and get particles falling and bouncing inside the `[-1, 1]^3` container before adding SPH fluid pressure math.
+
+### Step 2.1 — Declare `Particle` and `FluidSimulation`
+**File to edit:** `src/FluidSimulation.hpp`
+
+```cpp
+#pragma once
+
+#include <glm/glm.hpp>
+#include <vector>
+
 struct Particle
 {
     glm::vec3 position{0.0f};
@@ -54,145 +272,299 @@ struct Particle
     float density = 0.0f;
     float pressure = 0.0f;
 };
-```
 
-### 3.2 Spawning a Dam-Break Block
-
-Query the box bounds from `BoxRenderer`:
-
-```cpp
-glm::vec3 minB = boxRenderer.getMinBounds(); // (-1, -1, -1)
-glm::vec3 maxB = boxRenderer.getMaxBounds(); // ( 1,  1,  1)
-```
-
-Pick a uniform particle spacing `s` (for example `s = 0.08f`) and spawn a grid of particles inside one half of the container (leaving room to splash across the box):
-
-```cpp
-// Example: 10 x 16 x 12 = 1,920 particles
-for (int x = 0; x < 10; ++x)
-    for (int y = 0; y < 16; ++y)
-        for (int z = 0; z < 12; ++z)
-        {
-            glm::vec3 pos = glm::vec3(
-                minB.x + 0.10f + x * s,
-                minB.y + 0.10f + y * s,
-                minB.z + 0.10f + z * s
-            );
-            // Small jitter (e.g., +/- 0.002f) prevents perfectly stacked columns
-            particles.push_back(Particle{pos});
-        }
-```
-
-### 3.3 Fixed-Timestep Loop in `src/main.cpp`
-
-Never feed raw variable `deltaTime` directly into SPH — if you drag the window or hit a frame hitch, a large `dt` will launch particles to infinity. Use an accumulator:
-
-```cpp
-constexpr float fixedDt = 1.0f / 120.0f;
-float accumulator = 0.0f;
-
-// Inside the while (!glfwWindowShouldClose(window)) loop:
-accumulator += std::min(deltaTime, 0.05f); // Clamp hitch spikes
-while (accumulator >= fixedDt)
+class FluidSimulation
 {
-    fluidSim.step(fixedDt);
-    accumulator -= fixedDt;
+public:
+    FluidSimulation(const glm::vec3& minBounds, const glm::vec3& maxBounds);
+
+    void reset();
+    void step(float dt);
+
+    const std::vector<Particle>& getParticles() const { return particles_; }
+    float getParticleRadius() const { return particleRadius_; }
+
+    // Optional interactive toggles for later
+    void setGravity(const glm::vec3& g) { gravity_ = g; }
+
+private:
+    glm::vec3 minBounds_;
+    glm::vec3 maxBounds_;
+    glm::vec3 gravity_{0.0f, -9.81f, 0.0f};
+
+    std::vector<Particle> particles_;
+
+    // Visual & collision radius of each particle
+    float particleRadius_ = 0.028f;
+    // Damping on wall bounce (0 = sticks to wall, 1 = perfect elastic bounce)
+    float wallRestitution_ = 0.35f;
+
+    void spawnDamBreak();
+    void integrateAndCollide(float dt);
+};
+```
+
+---
+
+### Step 2.2 — Implement Particle Spawning, Gravity & Wall Collisions
+**File to edit:** `src/FluidSimulation.cpp`
+
+```cpp
+#include "FluidSimulation.hpp"
+
+#include <algorithm>
+#include <random>
+
+FluidSimulation::FluidSimulation(const glm::vec3& minBounds, const glm::vec3& maxBounds)
+    : minBounds_(minBounds)
+    , maxBounds_(maxBounds)
+{
+    reset();
 }
-```
 
-### 3.4 Semi-Implicit Euler & Container Boundary Collisions
-
-For Milestone 1, integrate only gravity `(0, -9.81f, 0)` and clamp each particle to `[minB + r, maxB - r]` where `r` is the visual/collision particle radius (e.g., `r = 0.025f`):
-
-```cpp
-constexpr float restitution = 0.3f; // 0 = sticky wall, 1 = elastic bounce
-
-for (auto& p : particles)
+void FluidSimulation::reset()
 {
-    glm::vec3 accel = (p.force / std::max(p.density, 1e-4f)) + glm::vec3(0.0f, -9.81f, 0.0f);
-    p.velocity += accel * dt;
-    p.position += p.velocity * dt;
+    particles_.clear();
+    spawnDamBreak();
+}
 
-    for (int axis = 0; axis < 3; ++axis)
+void FluidSimulation::spawnDamBreak()
+{
+    // Spawn a 10 x 16 x 12 block (1,920 particles) in one corner of the [-1, 1]^3 box
+    const int countX = 10;
+    const int countY = 16;
+    const int countZ = 12;
+    const float spacing = 0.08f;
+
+    particles_.reserve(static_cast<size_t>(countX * countY * countZ));
+
+    // Deterministic RNG so small jitter breaks unnatural grid symmetry
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> jitter(-0.003f, 0.003f);
+
+    const glm::vec3 start = minBounds_ + glm::vec3(0.10f);
+
+    for (int x = 0; x < countX; ++x)
     {
-        const float lo = minBounds[axis] + particleRadius;
-        const float hi = maxBounds[axis] - particleRadius;
-        if (p.position[axis] < lo)
+        for (int y = 0; y < countY; ++y)
         {
-            p.position[axis] = lo;
-            if (p.velocity[axis] < 0.0f) p.velocity[axis] *= -restitution;
+            for (int z = 0; z < countZ; ++z)
+            {
+                Particle p;
+                p.position = start + glm::vec3(
+                    x * spacing + jitter(rng),
+                    y * spacing + jitter(rng),
+                    z * spacing + jitter(rng)
+                );
+                particles_.push_back(p);
+            }
         }
-        else if (p.position[axis] > hi)
+    }
+}
+
+void FluidSimulation::step(float dt)
+{
+    // In Milestone 4 we will insert density/pressure/viscosity passes right here!
+    integrateAndCollide(dt);
+}
+
+void FluidSimulation::integrateAndCollide(float dt)
+{
+    for (Particle& p : particles_)
+    {
+        // For Milestone 2 (before SPH density is computed), acceleration is just gravity.
+        // In Milestone 4 we will add (p.force / p.density).
+        const glm::vec3 accel = gravity_;
+
+        // Semi-Implicit Euler: update velocity first, then position using the new velocity
+        p.velocity += accel * dt;
+        p.position += p.velocity * dt;
+
+        // Clamp against all 6 faces of the box (axis 0=X, 1=Y, 2=Z)
+        for (int axis = 0; axis < 3; ++axis)
         {
-            p.position[axis] = hi;
-            if (p.velocity[axis] > 0.0f) p.velocity[axis] *= -restitution;
+            const float lo = minBounds_[axis] + particleRadius_;
+            const float hi = maxBounds_[axis] - particleRadius_;
+
+            if (p.position[axis] < lo)
+            {
+                p.position[axis] = lo;
+                if (p.velocity[axis] < 0.0f)
+                {
+                    p.velocity[axis] *= -wallRestitution_;
+                }
+            }
+            else if (p.position[axis] > hi)
+            {
+                p.position[axis] = hi;
+                if (p.velocity[axis] > 0.0f)
+                {
+                    p.velocity[axis] *= -wallRestitution_;
+                }
+            }
         }
     }
 }
 ```
 
-*(Note: For Milestone 1 before density is computed, just use `accel = glm::vec3(0.0f, -9.81f, 0.0f)`.)*
+> **Why Semi-Implicit Euler?** Updating `velocity` *before* `position` is just as cheap as standard Euler, but much more stable for oscillatory systems like springs and fluids.
 
 ---
 
-## 4. Milestone 2 — Rendering Particles in OpenGL
+## 4. Milestone 3 — Rendering Particles as 3D Spheres (`ParticleRenderer`)
 
-The cleanest and fastest way to render thousands of 3D fluid particles in OpenGL 3.3 Core is **ray-cast sphere impostors using `GL_POINTS`**. Each particle is a single vertex uploaded to a dynamic VBO, sized in perspective by the vertex shader, and shaded as a lit 3D sphere in the fragment shader.
+Instead of drawing 2,000+ separate sphere meshes (slow draw calls or complex instancing setup), OpenGL lets us send **1 vertex per particle** using `GL_POINTS` and turn each point into a lit 3D sphere inside the fragment shader.
 
-### 4.1 GPU Data Layout & Dynamic VBO (`ParticleRenderer`)
-
-Define a compact GPU-friendly struct:
+### Step 3.1 — Declare `ParticleRenderer`
+**File to edit:** `src/ParticleRenderer.hpp`
 
 ```cpp
-struct ParticleVertex
+#pragma once
+
+#include <glad/glad.h>
+#include <glm/glm.hpp>
+#include <cstddef>
+#include <vector>
+
+class Shader;
+struct Particle;
+
+class ParticleRenderer
 {
-    glm::vec3 position;
-    float speed; // Used to color calm water blue and fast splashes white/cyan
+public:
+    ParticleRenderer() = default;
+    ~ParticleRenderer();
+
+    ParticleRenderer(const ParticleRenderer&) = delete;
+    ParticleRenderer& operator=(const ParticleRenderer&) = delete;
+
+    void init(std::size_t maxParticles);
+    void render(
+        const Shader& shader,
+        const std::vector<Particle>& particles,
+        float particleRadius,
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        int viewportHeight
+    );
+
+private:
+    struct ParticleVertex
+    {
+        glm::vec3 position;
+        float speed;
+    };
+
+    GLuint vao_ = 0;
+    GLuint vbo_ = 0;
+    std::size_t maxParticles_ = 0;
+    std::vector<ParticleVertex> stagingBuffer_;
 };
 ```
 
-Setup the VAO/VBO once in `ParticleRenderer::init(size_t maxParticles)`:
+---
+
+### Step 3.2 — Implement Dynamic VBO Upload & Drawing
+**File to edit:** `src/ParticleRenderer.cpp`
+
+Notice `#include <cstddef>` for `offsetof` and `#include <algorithm>` for `std::min`!
 
 ```cpp
-glGenVertexArrays(1, &vao_);
-glGenBuffers(1, &vbo_);
-glBindVertexArray(vao_);
-glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-glBufferData(GL_ARRAY_BUFFER, maxParticles * sizeof(ParticleVertex), nullptr, GL_DYNAMIC_DRAW);
+#include "ParticleRenderer.hpp"
+#include "FluidSimulation.hpp"
+#include "Shader.hpp"
 
-// location 0: position
-glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(ParticleVertex), (void*)offsetof(ParticleVertex, position));
-glEnableVertexAttribArray(0);
+#include <algorithm>
+#include <cstddef>
 
-// location 1: speed
-glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(ParticleVertex), (void*)offsetof(ParticleVertex, speed));
-glEnableVertexAttribArray(1);
-glBindVertexArray(0);
+ParticleRenderer::~ParticleRenderer()
+{
+    if (vbo_ != 0) glDeleteBuffers(1, &vbo_);
+    if (vao_ != 0) glDeleteVertexArrays(1, &vao_);
+}
+
+void ParticleRenderer::init(std::size_t maxParticles)
+{
+    maxParticles_ = maxParticles;
+    stagingBuffer_.reserve(maxParticles_);
+
+    glGenVertexArrays(1, &vao_);
+    glGenBuffers(1, &vbo_);
+
+    glBindVertexArray(vao_);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+
+    // Allocate GPU buffer once with GL_DYNAMIC_DRAW (nullptr means uninitialized for now)
+    glBufferData(
+        GL_ARRAY_BUFFER,
+        static_cast<GLsizeiptr>(maxParticles_ * sizeof(ParticleVertex)),
+        nullptr,
+        GL_DYNAMIC_DRAW
+    );
+
+    // Attribute 0: vec3 position
+    glVertexAttribPointer(
+        0, 3, GL_FLOAT, GL_FALSE,
+        sizeof(ParticleVertex),
+        reinterpret_cast<const void*>(offsetof(ParticleVertex, position))
+    );
+    glEnableVertexAttribArray(0);
+
+    // Attribute 1: float speed
+    glVertexAttribPointer(
+        1, 1, GL_FLOAT, GL_FALSE,
+        sizeof(ParticleVertex),
+        reinterpret_cast<const void*>(offsetof(ParticleVertex, speed))
+    );
+    glEnableVertexAttribArray(1);
+
+    glBindVertexArray(0);
+}
+
+void ParticleRenderer::render(
+    const Shader& shader,
+    const std::vector<Particle>& particles,
+    float particleRadius,
+    const glm::mat4& view,
+    const glm::mat4& projection,
+    int viewportHeight)
+{
+    if (particles.empty() || vao_ == 0) return;
+
+    const std::size_t count = std::min(particles.size(), maxParticles_);
+    stagingBuffer_.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        stagingBuffer_[i].position = particles[i].position;
+        stagingBuffer_[i].speed = glm::length(particles[i].velocity);
+    }
+
+    // Stream new positions into the existing GPU allocation (no reallocation)
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+    glBufferSubData(
+        GL_ARRAY_BUFFER,
+        0,
+        static_cast<GLsizeiptr>(count * sizeof(ParticleVertex)),
+        stagingBuffer_.data()
+    );
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    shader.use();
+    shader.setMat4("uView", view);
+    shader.setMat4("uProjection", projection);
+    shader.setFloat("uParticleRadius", particleRadius);
+    shader.setFloat("uViewportHeight", static_cast<float>(viewportHeight));
+
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
+    glBindVertexArray(0);
+}
 ```
 
-Each frame, pack `particles` into `std::vector<ParticleVertex>` and upload with `glBufferSubData`:
+---
 
-```cpp
-glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-glBufferSubData(GL_ARRAY_BUFFER, 0, gpuVertices.size() * sizeof(ParticleVertex), gpuVertices.data());
-```
-
-Enable point sizing in `main.cpp` (once after `gladLoadGLLoader`):
-
-```cpp
-glEnable(GL_PROGRAM_POINT_SIZE);
-```
-
-And draw with:
-
-```cpp
-glBindVertexArray(vao_);
-glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(gpuVertices.size()));
-```
-
-### 4.2 `shaders/particle.vert`
-
-Compute screen-space point size from view-space depth so spheres shrink naturally with distance:
+### Step 3.3 — Write the Particle Shaders
+**File to edit:** `shaders/particle.vert`
 
 ```glsl
 #version 330 core
@@ -216,15 +588,14 @@ void main()
 
     gl_Position = uProjection * viewPos;
 
-    // Perspective point size: proj[1][1] = 1 / tan(fov / 2)
+    // Perspective-correct screen diameter in pixels:
+    // projection[1][1] = 1 / tan(fov / 2)
     float dist = max(-viewPos.z, 0.05);
     gl_PointSize = (uParticleRadius * uViewportHeight * uProjection[1][1]) / dist;
 }
 ```
 
-### 4.3 `shaders/particle.frag`
-
-Turn each square `GL_POINT` into a shaded 3D sphere by discarding pixels outside the unit circle and reconstructing the sphere normal:
+**File to edit:** `shaders/particle.frag`
 
 ```glsl
 #version 330 core
@@ -239,7 +610,8 @@ out vec4 FragColor;
 
 void main()
 {
-    // Map gl_PointCoord from [0, 1] to [-1, 1] (flip Y so +Y is up)
+    // gl_PointCoord goes from (0,0) top-left to (1,1) bottom-right.
+    // Remap to [-1, 1] with +Y pointing up.
     vec2 coord = gl_PointCoord * 2.0 - 1.0;
     coord.y = -coord.y;
 
@@ -247,14 +619,16 @@ void main()
     if (r2 > 1.0)
         discard;
 
+    // Reconstruct unit sphere normal in view space
     float z = sqrt(1.0 - r2);
     vec3 normal = normalize(vec3(coord, z));
 
-    // Simple directional key light in view space
+    // Diffuse + ambient lighting
     vec3 lightDir = normalize(vec3(0.4, 0.8, 0.6));
     float diffuse = max(dot(normal, lightDir), 0.0);
     float ambient = 0.28;
 
+    // Color calm water deep blue and fast-moving splashes bright cyan/white
     vec3 deepBlue = vec3(0.08, 0.38, 0.82);
     vec3 foamCyan = vec3(0.65, 0.92, 1.00);
     vec3 baseColor = mix(deepBlue, foamCyan, clamp(vSpeed / 4.5, 0.0, 1.0));
@@ -262,374 +636,384 @@ void main()
     vec3 color = baseColor * (ambient + 0.72 * diffuse);
     FragColor = vec4(color, 1.0);
 
-    // Optional: write true sphere depth so overlapping particles occlude accurately
+    // Write accurate sphere surface depth so overlapping spheres intersect cleanly
     vec4 clipPos = uProjection * vec4(vViewPos + normal * uParticleRadius, 1.0);
     float ndcDepth = clipPos.z / clipPos.w;
     gl_FragDepth = ndcDepth * 0.5 + 0.5;
 }
 ```
 
-*(Once you verify particles fall and bounce inside the wireframe box while you orbit the camera, move to Milestone 3!)*
+---
+
+### Step 3.4 — Hook Simulation & Particles into `main.cpp`
+**File to edit:** `src/main.cpp`
+
+1. **Add includes** at the top of `src/main.cpp`:
+   ```cpp
+   #include "FluidSimulation.hpp"
+   #include "ParticleRenderer.hpp"
+   #include <algorithm>
+   ```
+2. **Enable programmable point sizes** right after `glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);` (around line 196):
+   ```cpp
+   glEnable(GL_PROGRAM_POINT_SIZE);
+   ```
+   *(If you skip `glEnable(GL_PROGRAM_POINT_SIZE);`, OpenGL ignores `gl_PointSize` in `particle.vert` and every particle renders as a tiny 1-pixel dot!)*
+
+3. **Initialize shader, simulation, and renderer** right after `boxRenderer.init();` (around line 210):
+   ```cpp
+   Shader particleShader;
+   if (!particleShader.loadFromFiles(resolveShaderPath("particle.vert"), resolveShaderPath("particle.frag")))
+   {
+       std::cerr << "Failed to load particle shaders\n";
+       glfwDestroyWindow(window);
+       glfwTerminate();
+       return 1;
+   }
+
+   FluidSimulation fluidSim(boxRenderer.getMinBounds(), boxRenderer.getMaxBounds());
+
+   ParticleRenderer particleRenderer;
+   particleRenderer.init(fluidSim.getParticles().size());
+   ```
+
+4. **Step with a fixed timestep** and render particles inside the `while (!glfwWindowShouldClose(window))` loop:
+   ```cpp
+   constexpr float fixedDt = 1.0f / 120.0f;
+   float accumulator = 0.0f; // Declare once BEFORE the while loop!
+   ```
+   Inside the loop (replacing `(void)deltaTime;`):
+   ```cpp
+   // Cap deltaTime so dragging the window never causes a huge physics jump
+   accumulator += std::min(deltaTime, 0.05f);
+   while (accumulator >= fixedDt)
+   {
+       fluidSim.step(fixedDt);
+       accumulator -= fixedDt;
+   }
+   ```
+   And render particles right before `skybox.render(...)`:
+   ```cpp
+   boxRenderer.render(boxShader, view, projection);
+   particleRenderer.render(
+       particleShader,
+       fluidSim.getParticles(),
+       fluidSim.getParticleRadius(),
+       view,
+       projection,
+       state.height
+   );
+   skybox.render(skyboxShader, view, projection);
+   ```
+
+> **Build & Test Now!** Run the app: you should see 1,920 blue spheres drop to the bottom of the box and bounce slightly before settling flat on the floor. Now you're ready to make them behave like real fluid!
 
 ---
 
-## 5. Milestone 3 — Core 3D SPH Physics
+## 5. Milestone 4 — Core 3D SPH Fluid Physics
 
-In Smoothed Particle Hydrodynamics, every particle represents a small parcel of fluid of mass `m`. Physical quantities at particle `i` are interpolated from neighbors `j` within smoothing radius `h`.
+In Smoothed Particle Hydrodynamics (SPH), each particle carries mass $m$ and interacts with neighbors $j$ within smoothing radius $h$:
+- When particles get too crowded ($\rho_i > \rho_0$), pressure pushes them apart.
+- When neighboring particles move at different velocities, viscosity blends their motion smoothly.
 
-### 5.1 Parameter Sizing (Avoiding Exploding or Collapsing Fluid)
+### Step 4.1 — Add SPH Parameters & Pass Declarations
+**File to edit:** `src/FluidSimulation.hpp`
 
-The #1 beginner mistake in SPH is picking `h`, `mass`, and `restDensity` independently. Tie them directly to your spawn spacing `s` (e.g. `s = 0.08f`):
+Add these SPH constants and private methods inside `class FluidSimulation`:
 
 ```cpp
-const float spacing     = 0.08f;
-const float h           = spacing * 2.1f; // ~0.168f (each particle sees ~20-40 neighbors)
-const float restDensity = 1000.0f;        // kg/m^3 (water)
-const float mass        = restDensity * spacing * spacing * spacing; // ~0.512f
-const float stiffness   = 18.0f;          // Gas constant k (or Tait B); tune upward if too squishy
-const float viscosity   = 0.08f;          // Dynamic viscosity mu
+private:
+    // ... keep existing bounds, gravity_, particles_, particleRadius_, wallRestitution_ ...
+
+    // SPH parameters (tied to spawn spacing = 0.08f)
+    float smoothingRadius_ = 0.168f;  // h = 2.1 * spacing (~20-40 neighbors)
+    float restDensity_     = 1000.0f; // rho_0 (water)
+    float particleMass_    = 0.512f;  // m = restDensity * spacing^3
+    float stiffness_       = 18.0f;   // Gas constant k (increase if fluid feels too squishy)
+    float viscosity_       = 0.08f;   // Dynamic viscosity mu
+
+    // Precomputed 3D kernel constants
+    float poly6Coeff_     = 0.0f;
+    float spikyGradCoeff_ = 0.0f;
+    float viscLapCoeff_   = 0.0f;
+
+    void initKernelCoefficients();
+    void computeDensitiesAndPressures();
+    void computeForces();
 ```
 
-Because `mass = restDensity * spacing^3`, a uniform grid of particles at spacing `s` will naturally evaluate close to `restDensity`!
+---
 
-### 5.2 3D Smoothing Kernels
+### Step 4.2 — Implement 3D Kernels, Density/Pressure & Force Passes
+**File to edit:** `src/FluidSimulation.cpp`
 
-Make sure you use the **3D** normalization constants (2D tutorials use different constants):
-
-Let $r = \|\mathbf{x}_i - \mathbf{x}_j\|$ and $\mathbf{r} = \mathbf{x}_i - \mathbf{x}_j$. All kernels are `0` when $r \ge h$.
-
-1. **Poly6 Kernel** (used for **density**):
-   $$W_{\text{poly6}}(r, h) = \frac{315}{64 \pi h^9} (h^2 - r^2)^3$$
-
-2. **Spiky Kernel Gradient** (used for **pressure force** — prevents clumping when $r \to 0$):
-   $$\nabla W_{\text{spiky}}(\mathbf{r}, h) = -\frac{45}{\pi h^6} (h - r)^2 \frac{\mathbf{r}}{r}$$
-   *(Guard `r < 1e-6f`! For `i == j` skip; if two distinct particles overlap at `r ~ 0`, nudge along a tiny deterministic offset.)*
-
-3. **Viscosity Kernel Laplacian** (used for **viscosity force**):
-   $$\nabla^2 W_{\text{visc}}(r, h) = \frac{45}{\pi h^6} (h - r)$$
-
-Precompute the constant multipliers once when `h` changes:
+1. Add `#include <cmath>` at the top of `src/FluidSimulation.cpp`.
+2. Call `initKernelCoefficients();` inside the `FluidSimulation` constructor (before `reset()`).
+3. Update `step(float dt)` and `integrateAndCollide(float dt)` to run all three passes.
 
 ```cpp
-const float pi = 3.14159265358979323846f;
-const float poly6Coeff = 315.0f / (64.0f * pi * std::pow(h, 9));
-const float spikyGradCoeff = -45.0f / (pi * std::pow(h, 6));
-const float viscLapCoeff = 45.0f / (pi * std::pow(h, 6));
-```
-
-### 5.3 Simulation Substep Order
-
-Every `step(dt)` performs three passes over the particles:
-
-#### Pass 1: Density & Pressure
-For each particle `i`:
-
-```cpp
-float rho = 0.0f;
-for (int j : neighborsOf(i)) // includes j == i!
+void FluidSimulation::initKernelCoefficients()
 {
-    glm::vec3 diff = particles[i].position - particles[j].position;
-    float r2 = glm::dot(diff, diff);
-    if (r2 < h * h)
-    {
-        float term = (h * h - r2);
-        rho += mass * poly6Coeff * term * term * term;
-    }
+    constexpr float pi = 3.14159265358979323846f;
+    const float h = smoothingRadius_;
+
+    // 3D SPH normalization constants (different from 2D!)
+    poly6Coeff_     = 315.0f / (64.0f * pi * std::pow(h, 9));
+    spikyGradCoeff_ = -45.0f / (pi * std::pow(h, 6));
+    viscLapCoeff_   =  45.0f / (pi * std::pow(h, 6));
 }
-particles[i].density = std::max(rho, restDensity * 0.01f);
 
-// Clamp negative pressure to 0 (prevents tensile clustering at free surfaces)
-particles[i].pressure = std::max(0.0f, stiffness * (particles[i].density - restDensity));
-```
-
-*(Tip: For noticeably more incompressible water-like splashes, try the **Tait equation of state** later: `pressure = B * (std::pow(rho / restDensity, 7.0f) - 1.0f)`.)*
-
-#### Pass 2: Pressure & Viscosity Forces
-For each particle `i`:
-
-```cpp
-glm::vec3 fPressure(0.0f);
-glm::vec3 fViscosity(0.0f);
-
-for (int j : neighborsOf(i))
+void FluidSimulation::step(float dt)
 {
-    if (i == j) continue;
-
-    glm::vec3 rVec = particles[i].position - particles[j].position;
-    float r = glm::length(rVec);
-    if (r >= h || r < 1e-6f) continue;
-
-    glm::vec3 dir = rVec / r;
-    float hr = h - r;
-
-    // Symmetric pressure force (conserves momentum: F_ij = -F_ji)
-    float pressureTerm = -mass * (particles[i].pressure + particles[j].pressure) / (2.0f * particles[j].density);
-    fPressure += pressureTerm * spikyGradCoeff * (hr * hr) * dir;
-
-    // Viscosity force (dampens relative velocity between neighbors)
-    glm::vec3 velDiff = particles[j].velocity - particles[i].velocity;
-    fViscosity += viscosity * mass * (velDiff / particles[j].density) * (viscLapCoeff * hr);
+    computeDensitiesAndPressures();
+    computeForces();
+    integrateAndCollide(dt);
 }
 
-particles[i].force = fPressure + fViscosity;
-```
-
-*(Note on units: following Müller et al. (2003), `fPressure` and `fViscosity` above are **force densities** in $\text{N}/\text{m}^3$, so dividing `p.force` by `p.density` in Pass 3 yields acceleration in $\text{m}/\text{s}^2$. Alternatively, if you use the momentum-conserving acceleration form $\mathbf{a}_{\text{pressure}} = -\sum_j m (p_i / \rho_i^2 + p_j / \rho_j^2)\nabla W$, do not divide by `p.density` again in Pass 3.)*
-
-#### Pass 3: Integrate & Collide with Box Bounds
-Run the Semi-Implicit Euler integration and box boundary bounce from Milestone 1.
-
----
-
-## 6. Milestone 4 — Fast Neighbor Search (3D Spatial Hash Grid)
-
-Brute-force `O(N^2)` neighbor loops slow down sharply above ~1,500 particles. Because all interactions vanish beyond `h`, you can partition space into cubic cells of side length `cellSize = h` and only check the $3 \times 3 \times 3 = 27$ neighboring cells!
-
-### Zero-Allocation Spatial Hash Pattern
-
-1. Pick a hash table size `tableSize` (e.g. a prime near `2 * numParticles`, or simply `gridResX * gridResY * gridResZ` since your box is bounded to `[-1, 1]^3`!).
-   - In fact, because your box is fixed (`[-1, 1]^3`, width `2.0`), with `h = 0.168`, a dense 3D grid is only `12 x 12 x 12 = 1,728` cells!
-   - A **dense 3D grid of `(cellStart, cellCount)`** has **zero hash collisions** and takes just a few kilobytes!
-
-2. Algorithm every substep:
-   - Compute cell coordinate `(cx, cy, cz) = floor((pos - minBounds) / h)` clamped to `[0, gridDim - 1]`.
-   - Linear index `cellIdx = cx + gridDim.x * (cy + gridDim.y * cz)`.
-   - Count particles per cell (`cellCounts[cellIdx]++`).
-   - Compute prefix sum into `cellStart[cellIdx]`.
-   - Scatter particle indices into `sortedParticleIndices`.
-   - When querying neighbors of particle `i`, loop `dx, dy, dz in {-1, 0, +1}` and iterate over `sortedParticleIndices[cellStart[nCell] ... cellStart[nCell] + cellCounts[nCell])`.
-
-With this grid in place, **10,000–25,000+ 3D particles** will easily run in real time at 60 FPS on CPU!
-
----
-
-## 7. Milestone 5 — Adding a Skybox Environment (`./assets`)
-
-Your repository already contains the six cubemap PNG faces under `./assets/`:
-- `assets/px.png` (`+X` / right)
-- `assets/nx.png` (`-X` / left)
-- `assets/py.png` (`+Y` / top)
-- `assets/ny.png` (`-Y` / bottom)
-- `assets/pz.png` (`+Z` / front)
-- `assets/nz.png` (`-Z` / back)
-
-Adding a skybox gives the scene a full 3D backdrop as you orbit the camera—and later lets you sample realistic sky reflections on the fluid surface.
-
-### 7.1 Add Files & Image Loader (`stb_image.h`)
-
-Create a `Skybox` class and two shaders:
-
-```text
-fluidsim/
-├── assets/                          (existing: px, nx, py, ny, pz, nz .png)
-├── external/
-│   └── stb/
-│       └── stb_image.h              (new: single-header PNG decoder from nothings/stb)
-├── shaders/
-│   ├── skybox.vert                  (new)
-│   └── skybox.frag                  (new)
-└── src/
-    └── Skybox.hpp / .cpp            (new: cubemap texture + unit cube VAO/VBO)
-```
-
-1. **Get `stb_image.h`:**
-   - Download `stb_image.h` from the official `nothings/stb` repository into `external/stb/stb_image.h` (or fetch `nothings/stb` via `FetchContent` in `CMakeLists.txt`), then add `${CMAKE_CURRENT_SOURCE_DIR}/external/stb` to `target_include_directories(fluidsim PRIVATE ...)`.
-   - In **exactly one** `.cpp` file (for example, at the top of `src/Skybox.cpp`), define the implementation before including it:
-
-     ```cpp
-     #define STB_IMAGE_IMPLEMENTATION
-     #include "stb_image.h"
-     ```
-
-2. **Update `CMakeLists.txt`:**
-   - Add `src/Skybox.cpp` to `add_executable(fluidsim ...)`.
-   - Copy `assets/` into the build output folder alongside `shaders/` (and add a fallback compile definition just like `FLUIDSIM_SOURCE_SHADERS_DIR`):
-
-     ```cmake
-     target_compile_definitions(fluidsim PRIVATE
-         FLUIDSIM_SOURCE_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
-     )
-
-     add_custom_command(TARGET fluidsim POST_BUILD
-         COMMAND ${CMAKE_COMMAND} -E copy_directory
-             ${CMAKE_CURRENT_SOURCE_DIR}/assets
-             $<TARGET_FILE_DIR:fluidsim>/assets
-         COMMENT "Copying assets to build output directory"
-     )
-     ```
-
-   - In `src/main.cpp`, mirror `resolveShaderPath` with a `resolveAssetPath(filename)` helper checking `"assets"` first and `FLUIDSIM_SOURCE_ASSETS_DIR` second.
-
-### 7.2 Loading the Cubemap Texture (`Skybox.cpp`)
-
-In OpenGL, a cubemap is a single texture object (`GL_TEXTURE_CUBE_MAP`) whose 6 faces are uploaded to `GL_TEXTURE_CUBE_MAP_POSITIVE_X + i` in the exact order `+X, -X, +Y, -Y, +Z, -Z`:
-
-```cpp
-bool Skybox::load(const std::string& assetsDir)
+void FluidSimulation::computeDensitiesAndPressures()
 {
-    const std::array<std::string, 6> faceFiles = {
-        "px.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_X (Right)
-        "nx.png", // GL_TEXTURE_CUBE_MAP_NEGATIVE_X (Left)
-        "py.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_Y (Top)
-        "ny.png", // GL_TEXTURE_CUBE_MAP_NEGATIVE_Y (Bottom)
-        "pz.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_Z (Front)
-        "nz.png"  // GL_TEXTURE_CUBE_MAP_NEGATIVE_Z (Back)
-    };
+    const float h2 = smoothingRadius_ * smoothingRadius_;
+    const std::size_t n = particles_.size();
 
-    glGenTextures(1, &cubemapTex_);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex_);
-
-    // Cubemap faces use top-left origin in OpenGL; do NOT flip vertically
-    stbi_set_flip_vertically_on_load(false);
-
-    for (unsigned int i = 0; i < 6; ++i)
+    for (std::size_t i = 0; i < n; ++i)
     {
-        const std::string path = (std::filesystem::path(assetsDir) / faceFiles[i]).string();
-        int width = 0, height = 0, channels = 0;
-        // Request 4 channels (RGBA) so pixel rows are always 4-byte aligned
-        unsigned char* data = stbi_load(path.c_str(), &width, &height, &channels, 4);
-        if (!data)
+        float rho = 0.0f;
+        const glm::vec3& posI = particles_[i].position;
+
+        for (std::size_t j = 0; j < n; ++j) // Includes i == j (self-density)
         {
-            std::cerr << "[Skybox] Failed to load cubemap face: " << path << '\n';
-            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-            return false;
+            const glm::vec3 diff = posI - particles_[j].position;
+            const float r2 = glm::dot(diff, diff);
+            if (r2 < h2)
+            {
+                const float term = h2 - r2;
+                rho += particleMass_ * poly6Coeff_ * term * term * term;
+            }
         }
 
-        glTexImage2D(
-            GL_TEXTURE_CUBE_MAP_POSITIVE_X + i,
-            0,
-            GL_RGBA8,
-            width,
-            height,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            data
-        );
-        stbi_image_free(data);
+        particles_[i].density = std::max(rho, restDensity_ * 0.01f);
+
+        // Clamp negative pressure to 0 so surface particles don't clump together
+        particles_[i].pressure = std::max(0.0f, stiffness_ * (particles_[i].density - restDensity_));
+    }
+}
+
+void FluidSimulation::computeForces()
+{
+    const float h = smoothingRadius_;
+    const std::size_t n = particles_.size();
+
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        glm::vec3 fPressure(0.0f);
+        glm::vec3 fViscosity(0.0f);
+
+        const Particle& pi = particles_[i];
+
+        for (std::size_t j = 0; j < n; ++j)
+        {
+            if (i == j) continue;
+
+            const Particle& pj = particles_[j];
+            const glm::vec3 rVec = pi.position - pj.position;
+            const float r = glm::length(rVec);
+
+            if (r >= h || r < 1e-6f) continue;
+
+            const glm::vec3 dir = rVec / r;
+            const float hr = h - r;
+
+            // Symmetric pressure force density (N / m^3) using Spiky gradient
+            const float pressureTerm = -particleMass_ * (pi.pressure + pj.pressure) / (2.0f * pj.density);
+            fPressure += pressureTerm * spikyGradCoeff_ * (hr * hr) * dir;
+
+            // Viscosity force density (N / m^3) using Viscosity Laplacian
+            const glm::vec3 velDiff = pj.velocity - pi.velocity;
+            fViscosity += viscosity_ * particleMass_ * (velDiff / pj.density) * (viscLapCoeff_ * hr);
+        }
+
+        particles_[i].force = fPressure + fViscosity;
+    }
+}
+```
+
+4. Finally, update the single acceleration line inside `integrateAndCollide(float dt)` in `src/FluidSimulation.cpp`:
+
+```cpp
+// Replace: const glm::vec3 accel = gravity_;
+// With:    (force is force density in N/m^3, so dividing by density gives m/s^2)
+const glm::vec3 accel = (p.force / p.density) + gravity_;
+```
+
+> **Build & Test Now!** Your block of particles will now collapse as a real liquid dam-break, splash against the opposite wall of the box, and slosh back and forth! (Note: in Debug mode, 1,920 particles with $O(N^2)$ loops may feel a bit slow; **Release** mode or Milestone 5's spatial grid will make it fly!)
+
+---
+
+## 6. Milestone 5 — Fast Neighbor Search (3D Uniform Grid)
+
+Right now, `computeDensitiesAndPressures()` and `computeForces()` check every particle against every other particle ($1{,}920^2 \approx 3.7\text{ million}$ checks per substep). Because particles only interact within distance $h$, we can bin them into a 3D grid of cubes of side length $h$ and only check the $3 \times 3 \times 3 = 27$ neighboring cells!
+
+With a `[-1, 1]^3` box and `h = 0.168f`, the grid is only $12 \times 12 \times 12 = 1{,}728$ cells—meaning we don't even need a hash table with collisions; a **flat 3D array** works with zero allocations per frame!
+
+### Step 5.1 — Add Grid Storage to `FluidSimulation`
+**File to edit:** `src/FluidSimulation.hpp`
+
+Add `#include <cstddef>` and these private members/methods to `class FluidSimulation`:
+
+```cpp
+private:
+    // ... existing members ...
+
+    // Uniform 3D spatial grid for O(N) neighbor lookup
+    glm::ivec3 gridDims_{1, 1, 1};
+    std::vector<int> cellCounts_;
+    std::vector<int> cellStarts_;
+    std::vector<int> cellOffsets_;
+    std::vector<std::size_t> sortedIndices_;
+    std::vector<int> particleCell_;
+
+    glm::ivec3 positionToCell(const glm::vec3& pos) const;
+    int cellCoordToIndex(int cx, int cy, int cz) const;
+    void rebuildSpatialGrid();
+```
+
+---
+
+### Step 5.2 — Implement Counting-Sort Grid & Update Neighbor Loops
+**File to edit:** `src/FluidSimulation.cpp`
+
+1. In `FluidSimulation::FluidSimulation(...)` (or `initKernelCoefficients()`), compute `gridDims_` and pre-size the grid vectors once:
+
+```cpp
+const glm::vec3 boxSize = maxBounds_ - minBounds_;
+gridDims_ = glm::max(glm::ivec3(glm::ceil(boxSize / smoothingRadius_)), glm::ivec3(1));
+
+const std::size_t totalCells = static_cast<std::size_t>(gridDims_.x * gridDims_.y * gridDims_.z);
+cellCounts_.assign(totalCells, 0);
+cellStarts_.assign(totalCells, 0);
+cellOffsets_.assign(totalCells, 0);
+```
+
+2. Implement `positionToCell`, `cellCoordToIndex`, and `rebuildSpatialGrid`:
+
+```cpp
+glm::ivec3 FluidSimulation::positionToCell(const glm::vec3& pos) const
+{
+    const glm::ivec3 cell = glm::ivec3(glm::floor((pos - minBounds_) / smoothingRadius_));
+    return glm::clamp(cell, glm::ivec3(0), gridDims_ - glm::ivec3(1));
+}
+
+int FluidSimulation::cellCoordToIndex(int cx, int cy, int cz) const
+{
+    return cx + gridDims_.x * (cy + gridDims_.y * cz);
+}
+
+void FluidSimulation::rebuildSpatialGrid()
+{
+    const std::size_t n = particles_.size();
+    sortedIndices_.resize(n);
+    particleCell_.resize(n);
+
+    std::fill(cellCounts_.begin(), cellCounts_.end(), 0);
+
+    // Pass 1: count how many particles fall into each cell
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const glm::ivec3 c = positionToCell(particles_[i].position);
+        const int idx = cellCoordToIndex(c.x, c.y, c.z);
+        particleCell_[i] = idx;
+        cellCounts_[idx]++;
     }
 
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    // Pass 2: exclusive prefix sum -> starting index of each cell inside sortedIndices_
+    int runningSum = 0;
+    for (std::size_t c = 0; c < cellCounts_.size(); ++c)
+    {
+        cellStarts_[c] = runningSum;
+        cellOffsets_[c] = runningSum;
+        runningSum += cellCounts_[c];
+    }
 
-    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-    return true;
+    // Pass 3: scatter particle indices into contiguous cell ranges
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        const int cell = particleCell_[i];
+        const int dst = cellOffsets_[cell]++;
+        sortedIndices_[dst] = i;
+    }
 }
 ```
 
-*(Tip: Call `glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);` once during OpenGL initialization in `src/main.cpp` so linear filtering blends smoothly across the 12 cube edges instead of leaving faint seam lines.)*
-
-### 7.3 Unit Cube VAO & VBO
-
-Set up a simple 36-vertex cube spanning `[-1, 1]^3` inside `Skybox::setupMesh()` (no EBO needed):
+3. Call `rebuildSpatialGrid();` at the start of `FluidSimulation::step(float dt)`:
 
 ```cpp
-const float skyboxVertices[] = {
-    -1.0f,  1.0f, -1.0f,  -1.0f, -1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
-     1.0f, -1.0f, -1.0f,   1.0f,  1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
-
-    -1.0f, -1.0f,  1.0f,  -1.0f, -1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
-    -1.0f,  1.0f, -1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
-
-     1.0f, -1.0f, -1.0f,   1.0f, -1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
-     1.0f,  1.0f,  1.0f,   1.0f,  1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
-
-    -1.0f, -1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
-     1.0f,  1.0f,  1.0f,   1.0f, -1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
-
-    -1.0f,  1.0f, -1.0f,   1.0f,  1.0f, -1.0f,   1.0f,  1.0f,  1.0f,
-     1.0f,  1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f,  1.0f, -1.0f,
-
-    -1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f, -1.0f,
-     1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f,  1.0f
-};
-```
-
-Upload to a `VAO`/`VBO` with `glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr)` and draw 36 vertices with `glDrawArrays(GL_TRIANGLES, 0, 36)`.
-
-### 7.4 Skybox Shaders (`shaders/skybox.vert` & `shaders/skybox.frag`)
-
-In `skybox.vert`, output `pos.xyww` so after perspective division `z / w = 1.0` — placing the skybox at the far plane behind all scene geometry:
-
-```glsl
-#version 330 core
-
-layout (location = 0) in vec3 aPos;
-
-uniform mat4 uView;
-uniform mat4 uProjection;
-
-out vec3 vTexDir;
-
-void main()
+void FluidSimulation::step(float dt)
 {
-    vTexDir = aPos;
-    vec4 pos = uProjection * uView * vec4(aPos, 1.0);
-    gl_Position = pos.xyww;
+    rebuildSpatialGrid();
+    computeDensitiesAndPressures();
+    computeForces();
+    integrateAndCollide(dt);
 }
 ```
 
-In `skybox.frag`, sample the `samplerCube` directly using the 3D direction vector:
-
-```glsl
-#version 330 core
-
-in vec3 vTexDir;
-
-uniform samplerCube uSkybox;
-
-out vec4 FragColor;
-
-void main()
-{
-    FragColor = texture(uSkybox, vTexDir);
-}
-```
-
-### 7.5 Rendering Order & Removing Camera Translation
-
-Render the skybox **last** in your frame (after `boxRenderer.render(...)` and your `particleRenderer.render(...)`, before any transparent glass box walls if you add them later). Two crucial details:
-
-1. **Strip translation from `view`:** Convert `view` to `mat3` and back to `mat4` (`glm::mat4 skyView = glm::mat4(glm::mat3(view));`) so orbiting rotates the sky, while zooming or panning never moves you closer to a skybox wall.
-2. **Use `GL_LEQUAL` depth testing:** Because `gl_Position.z` equals `1.0` after perspective divide, `GL_LESS` (OpenGL's default) would reject every skybox pixel against the cleared depth buffer (`1.0`).
+4. Replace the inner `for (std::size_t j = 0; j < n; ++j)` loop in **both** `computeDensitiesAndPressures()` and `computeForces()` with a 27-cell neighborhood loop:
 
 ```cpp
-void Skybox::render(const Shader& shader, const glm::mat4& view, const glm::mat4& projection) const
+const glm::ivec3 center = positionToCell(particles_[i].position);
+
+for (int dz = -1; dz <= 1; ++dz)
 {
-    glDepthFunc(GL_LEQUAL);
-    glDepthMask(GL_FALSE);
+    const int nz = center.z + dz;
+    if (nz < 0 || nz >= gridDims_.z) continue;
 
-    shader.use();
-    // Keep only camera rotation, remove translation
-    shader.setMat4("uView", glm::mat4(glm::mat3(view)));
-    shader.setMat4("uProjection", projection);
-    shader.setInt("uSkybox", 0);
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        const int ny = center.y + dy;
+        if (ny < 0 || ny >= gridDims_.y) continue;
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex_);
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const int nx = center.x + dx;
+            if (nx < 0 || nx >= gridDims_.x) continue;
 
-    glBindVertexArray(vao_);
-    glDrawArrays(GL_TRIANGLES, 0, 36);
-    glBindVertexArray(0);
+            const int cellIdx = cellCoordToIndex(nx, ny, nz);
+            const int begin = cellStarts_[cellIdx];
+            const int end = begin + cellCounts_[cellIdx];
 
-    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-    glDepthMask(GL_TRUE);
-    glDepthFunc(GL_LESS);
+            for (int k = begin; k < end; ++k)
+            {
+                const std::size_t j = sortedIndices_[k];
+                // ... exact same density or force body using j ...
+            }
+        }
+    }
 }
 ```
 
-### 7.6 Bonus: Reflecting the Skybox on Your Fluid
+> **Performance Boost:** With this grid, try increasing `spawnDamBreak()` to `14 x 24 x 16 = 5,376` particles (reducing `spacing` to `0.06f`, `smoothingRadius_` to `0.126f`, and `particleMass_ = 1000.0f * 0.06f * 0.06f * 0.06f = 0.216f`).
 
-Once `cubemapTex_` is loaded, you can bind the exact same cubemap texture on texture unit `1` during `ParticleRenderer::render(...)` and blend a subtle Fresnel sky reflection into `shaders/particle.frag`:
+---
+
+## 7. Milestone 6 — Polish, Skybox Reflections & Controls
+
+### 7.1 Interactive Simulation Controls
+**File to edit:** `src/main.cpp`
+
+1. Add `bool paused = false;` and `bool resetRequested = false;` (or a pointer `FluidSimulation* fluidSim = nullptr;`) inside `struct AppState`.
+2. In `keyCallback(...)`:
+   - `GLFW_KEY_SPACE`: toggle `state->paused = !state->paused;`
+   - `GLFW_KEY_BACKSPACE`: call `state->fluidSim->reset();`
+   - `GLFW_KEY_G` / arrow keys: rotate or flip `gravity` to slosh the fluid around!
+
+### 7.2 Fresnel Skybox Reflections on Water
+**Files to edit:** `src/ParticleRenderer.hpp`, `src/ParticleRenderer.cpp`, `shaders/particle.frag`
+
+1. Pass `skybox.getCubemapTexture()` into `ParticleRenderer::render(...)`, bind it to `GL_TEXTURE1`, and set `shader.setInt("uSkybox", 1);` + `shader.setMat4("uInvView", glm::inverse(view));`.
+2. In `shaders/particle.frag`, add `uniform samplerCube uSkybox;` and `uniform mat4 uInvView;`, then blend a Fresnel sky reflection:
 
 ```glsl
-// In particle.frag (with normal and view-space position, or world-space inverse view)
 vec3 viewDir = normalize(-vViewPos);
 vec3 reflView = reflect(-viewDir, normal);
-// Transform reflection vector back to world space using mat3(uInvView)
 vec3 reflWorld = mat3(uInvView) * reflView;
 vec3 skyColor = texture(uSkybox, reflWorld).rgb;
 
@@ -637,34 +1021,22 @@ float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
 color = mix(color, skyColor, 0.45 * fresnel);
 ```
 
----
-
-## 8. Milestone 6 — Polish & Next Steps
-
-Once the core SPH simulation and skybox are running smoothly inside the orbitable box, here are rewarding upgrades to tackle next:
-
-1. **Interactive Controls in `main.cpp`:**
-   - `Space`: Pause / resume simulation.
-   - `Backspace`: Reset particles to initial dam-break state.
-   - `G` or arrow keys: Tilt gravity vector so you can slosh water around the box.
-2. **Translucent Glass Box Walls:**
-   - Add 6 semi-transparent quads to `BoxRenderer` (rendered *after* opaque particles and the skybox, with `glDepthMask(GL_FALSE)` and `GL_BLEND` enabled) so the box reads as a glass tank.
-3. **Better Incompressibility (PBF / WCSPH):**
-   - Upgrade from standard SPH to **Position Based Fluids (PBF)** (Macklin & Müller 2013) — PBF lets you take larger `1/60s` timesteps without pressure explosions.
-4. **Fluid Surface Rendering (Advanced):**
-   - **Screen-Space Fluid Rendering (SSFR):** Render particle depths to an FBO, apply bilateral Gaussian blur in screen space to smooth spheres into a continuous sheet, reconstruct normals, and shade with Fresnel reflection (sampling `uSkybox`) + refraction.
-   - **Marching Cubes:** Sample density onto a 3D voxel grid and extract an actual triangle mesh.
+### 7.3 Further Upgrades
+- **Tait Equation of State (Less Compressible Water):** In `computeDensitiesAndPressures()`, replace ideal gas pressure with `B * (std::pow(rho / restDensity_, 7.0f) - 1.0f)` (clamped to `>= 0.0f`).
+- **Translucent Glass Box Walls:** Add 6 semi-transparent quads to `src/BoxRenderer.cpp` and draw them *after* particles and skybox with `glDepthMask(GL_FALSE)`.
+- **Position Based Fluids (PBF) / Screen-Space Fluid Rendering (SSFR):** Smooth particle depths in screen space into a continuous glossy water surface.
 
 ---
 
-## 9. Troubleshooting Checklist
+## 8. Troubleshooting Checklist
 
-| Symptom | Likely Cause | Fix |
+| Symptom | Likely Cause | File to Check & Fix |
 | :--- | :--- | :--- |
-| Particles explode immediately on frame 1 | `dt` too large, `stiffness` too high, or 2D kernel constants used | Clamp `dt`, use `fixedDt = 1/120`, double-check 3D `poly6` / `spiky` constants. |
-| Particles collapse into a tight ball | Using `poly6` gradient instead of `spiky` gradient, or negative pressure not clamped | Switch pressure gradient to `spiky` and clamp `pressure = max(0, ...)`. |
-| Fluid feels like compressible smoke | `stiffness` too low for `restDensity` | Increase `stiffness`, reduce `fixedDt`, or use Tait EOS. |
-| Particles fall through the floor | Missing wall clamp or `particleRadius` = 0 | Clamp position to `[minBounds + r, maxBounds - r]` after integrating position. |
-| Frame rate drops when window is moved | Accumulated `deltaTime` spikes | Always cap frame `deltaTime` (e.g. `std::min(deltaTime, 0.05f)`). |
-| Skybox does not appear at all | `glDepthFunc(GL_LEQUAL)` not set, or `pos.xyww` missing | Draw skybox with `glDepthFunc(GL_LEQUAL)` and `gl_Position = pos.xyww;`. |
-| Skybox faces look upside down or seams are visible | `stbi_set_flip_vertically_on_load(true)` left on, or seam filtering off | Set `stbi_set_flip_vertically_on_load(false)`, use `GL_CLAMP_TO_EDGE`, and call `glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS)`. |
+| Compiler error: `cannot access private member` on `Skybox::load` | Methods inside `class Skybox` need `public:` | `src/Skybox.hpp`: add `public:` above constructors/methods. |
+| Compiler error: `'offsetof': identifier not found` | Missing `<cstddef>` include | `src/ParticleRenderer.cpp`: add `#include <cstddef>`. |
+| Particles render as 1-pixel dots | Programmable point size not enabled | `src/main.cpp`: add `glEnable(GL_PROGRAM_POINT_SIZE);`. |
+| Skybox doesn't appear or clips geometry | Wrong depth test or missing `pos.xyww` | `src/Skybox.cpp` (`GL_LEQUAL`) & `shaders/skybox.vert` (`pos.xyww`). |
+| Skybox faces look upside down or show seams | Vertical flip left enabled or seamless filtering off | `src/Skybox.cpp` (`stbi_set_flip_vertically_on_load(false)`) & `src/main.cpp` (`GL_TEXTURE_CUBE_MAP_SEAMLESS`). |
+| Particles explode on frame 1 | `dt` too large, `stiffness_` too high, or `r == 0` division | `src/main.cpp` (`fixedDt = 1/120`, clamp `deltaTime`) & `src/FluidSimulation.cpp` (`r < 1e-6f` guard). |
+| Particles clump into a tight ball | Negative pressure not clamped or wrong kernel | `src/FluidSimulation.cpp`: clamp `pressure >= 0.0f` and use Spiky gradient for pressure. |
+| Fluid compresses like gas | `stiffness_` too low for `restDensity_` | `src/FluidSimulation.hpp`: increase `stiffness_` or reduce `fixedDt`. |

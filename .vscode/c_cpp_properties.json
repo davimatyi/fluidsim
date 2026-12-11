@@ -4,6 +4,7 @@
             "name": "Win32-MSVC",
             "includePath": [
                 "${workspaceFolder}/src",
+                "${workspaceFolder}/external",
                 "${workspaceFolder}/external/glad/include",
                 "${workspaceFolder}/build/_deps/glfw-src/include",
                 "${workspaceFolder}/build/_deps/glm-src"
@@ -11,7 +12,8 @@
             "defines": [
                 "WIN32",
                 "_WINDOWS",
-                "FLUIDSIM_SOURCE_SHADERS_DIR=\"${workspaceFolder}/shaders\""
+                "FLUIDSIM_SOURCE_SHADERS_DIR=\"${workspaceFolder}/shaders\"",
+                "FLUIDSIM_SOURCE_ASSETS_DIR=\"${workspaceFolder}/assets\""
             ],
             "windowsSdkVersion": "10.0.19041.0",
             "compilerPath": "C:/Program Files (x86)/Microsoft Visual Studio/2019/BuildTools/VC/Tools/MSVC/14.29.30133/bin/Hostx64/x64/cl.exe",

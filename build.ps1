@@ -21,16 +21,22 @@ if (-not $cmakeCmd) {
 
 $buildDir = Join-Path $PSScriptRoot "build"
 $cachePath = Join-Path $buildDir "CMakeCache.txt"
-$needsConfigure = -not (Test-Path $cachePath)
+$hasCache = Test-Path $cachePath
+$cachedGenerator = ""
+$cacheContent = ""
+
+if ($hasCache) {
+    $cacheContent = Get-Content $cachePath -Raw
+    if ($cacheContent -match "(?m)^CMAKE_GENERATOR:INTERNAL=(.+?)\r?$") {
+        $cachedGenerator = $Matches[1].Trim()
+    }
+}
 
 $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
-if ($ninjaCmd -and (Test-Path $vcvars)) {
-    if (-not $needsConfigure) {
-        $cacheContent = Get-Content $cachePath -Raw
-        if ($cacheContent -notmatch "(?m)^CMAKE_BUILD_TYPE:STRING=$Config\r?$") {
-            $needsConfigure = $true
-        }
-    }
+$useNinja = ($cachedGenerator -eq "Ninja") -or ((-not $hasCache) -and $ninjaCmd -and (Test-Path $vcvars))
+
+if ($useNinja) {
+    $needsConfigure = (-not $hasCache) -or ($cacheContent -notmatch "(?m)^CMAKE_BUILD_TYPE:STRING=$Config\r?$")
     $configurePart = ""
     if ($needsConfigure) {
         $configurePart = "cmake -S `"$PSScriptRoot`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && "
@@ -39,7 +45,7 @@ if ($ninjaCmd -and (Test-Path $vcvars)) {
     cmd /c $cmdLine
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
-    if ($needsConfigure) {
+    if (-not $hasCache) {
         cmake -S $PSScriptRoot -B $buildDir -G "Visual Studio 16 2019" -A x64
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }

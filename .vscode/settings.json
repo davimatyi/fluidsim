@@ -1,0 +1,7 @@
+{
+    "cmake.generator": "Ninja",
+    "cmake.preferredGenerators": [
+        "Ninja"
+    ],
+    "antigravity.enableInlineDiff": false
+}
