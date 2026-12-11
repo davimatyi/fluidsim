@@ -403,25 +403,261 @@ With this grid in place, **10,000–25,000+ 3D particles** will easily run in re
 
 ---
 
-## 7. Milestone 5 — Polish & Next Steps
+## 7. Milestone 5 — Adding a Skybox Environment (`./assets`)
 
-Once the core SPH simulation is running smoothly inside the orbitable box, here are rewarding upgrades to tackle next:
+Your repository already contains the six cubemap PNG faces under `./assets/`:
+- `assets/px.png` (`+X` / right)
+- `assets/nx.png` (`-X` / left)
+- `assets/py.png` (`+Y` / top)
+- `assets/ny.png` (`-Y` / bottom)
+- `assets/pz.png` (`+Z` / front)
+- `assets/nz.png` (`-Z` / back)
+
+Adding a skybox gives the scene a full 3D backdrop as you orbit the camera—and later lets you sample realistic sky reflections on the fluid surface.
+
+### 7.1 Add Files & Image Loader (`stb_image.h`)
+
+Create a `Skybox` class and two shaders:
+
+```text
+fluidsim/
+├── assets/                          (existing: px, nx, py, ny, pz, nz .png)
+├── external/
+│   └── stb/
+│       └── stb_image.h              (new: single-header PNG decoder from nothings/stb)
+├── shaders/
+│   ├── skybox.vert                  (new)
+│   └── skybox.frag                  (new)
+└── src/
+    └── Skybox.hpp / .cpp            (new: cubemap texture + unit cube VAO/VBO)
+```
+
+1. **Get `stb_image.h`:**
+   - Download `stb_image.h` from the official `nothings/stb` repository into `external/stb/stb_image.h` (or fetch `nothings/stb` via `FetchContent` in `CMakeLists.txt`), then add `${CMAKE_CURRENT_SOURCE_DIR}/external/stb` to `target_include_directories(fluidsim PRIVATE ...)`.
+   - In **exactly one** `.cpp` file (for example, at the top of `src/Skybox.cpp`), define the implementation before including it:
+
+     ```cpp
+     #define STB_IMAGE_IMPLEMENTATION
+     #include "stb_image.h"
+     ```
+
+2. **Update `CMakeLists.txt`:**
+   - Add `src/Skybox.cpp` to `add_executable(fluidsim ...)`.
+   - Copy `assets/` into the build output folder alongside `shaders/` (and add a fallback compile definition just like `FLUIDSIM_SOURCE_SHADERS_DIR`):
+
+     ```cmake
+     target_compile_definitions(fluidsim PRIVATE
+         FLUIDSIM_SOURCE_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+     )
+
+     add_custom_command(TARGET fluidsim POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E copy_directory
+             ${CMAKE_CURRENT_SOURCE_DIR}/assets
+             $<TARGET_FILE_DIR:fluidsim>/assets
+         COMMENT "Copying assets to build output directory"
+     )
+     ```
+
+   - In `src/main.cpp`, mirror `resolveShaderPath` with a `resolveAssetPath(filename)` helper checking `"assets"` first and `FLUIDSIM_SOURCE_ASSETS_DIR` second.
+
+### 7.2 Loading the Cubemap Texture (`Skybox.cpp`)
+
+In OpenGL, a cubemap is a single texture object (`GL_TEXTURE_CUBE_MAP`) whose 6 faces are uploaded to `GL_TEXTURE_CUBE_MAP_POSITIVE_X + i` in the exact order `+X, -X, +Y, -Y, +Z, -Z`:
+
+```cpp
+bool Skybox::load(const std::string& assetsDir)
+{
+    const std::array<std::string, 6> faceFiles = {
+        "px.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_X (Right)
+        "nx.png", // GL_TEXTURE_CUBE_MAP_NEGATIVE_X (Left)
+        "py.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_Y (Top)
+        "ny.png", // GL_TEXTURE_CUBE_MAP_NEGATIVE_Y (Bottom)
+        "pz.png", // GL_TEXTURE_CUBE_MAP_POSITIVE_Z (Front)
+        "nz.png"  // GL_TEXTURE_CUBE_MAP_NEGATIVE_Z (Back)
+    };
+
+    glGenTextures(1, &cubemapTex_);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex_);
+
+    // Cubemap faces use top-left origin in OpenGL; do NOT flip vertically
+    stbi_set_flip_vertically_on_load(false);
+
+    for (unsigned int i = 0; i < 6; ++i)
+    {
+        const std::string path = (std::filesystem::path(assetsDir) / faceFiles[i]).string();
+        int width = 0, height = 0, channels = 0;
+        // Request 4 channels (RGBA) so pixel rows are always 4-byte aligned
+        unsigned char* data = stbi_load(path.c_str(), &width, &height, &channels, 4);
+        if (!data)
+        {
+            std::cerr << "[Skybox] Failed to load cubemap face: " << path << '\n';
+            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            return false;
+        }
+
+        glTexImage2D(
+            GL_TEXTURE_CUBE_MAP_POSITIVE_X + i,
+            0,
+            GL_RGBA8,
+            width,
+            height,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            data
+        );
+        stbi_image_free(data);
+    }
+
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    return true;
+}
+```
+
+*(Tip: Call `glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);` once during OpenGL initialization in `src/main.cpp` so linear filtering blends smoothly across the 12 cube edges instead of leaving faint seam lines.)*
+
+### 7.3 Unit Cube VAO & VBO
+
+Set up a simple 36-vertex cube spanning `[-1, 1]^3` inside `Skybox::setupMesh()` (no EBO needed):
+
+```cpp
+const float skyboxVertices[] = {
+    -1.0f,  1.0f, -1.0f,  -1.0f, -1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
+     1.0f, -1.0f, -1.0f,   1.0f,  1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
+
+    -1.0f, -1.0f,  1.0f,  -1.0f, -1.0f, -1.0f,  -1.0f,  1.0f, -1.0f,
+    -1.0f,  1.0f, -1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
+
+     1.0f, -1.0f, -1.0f,   1.0f, -1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
+     1.0f,  1.0f,  1.0f,   1.0f,  1.0f, -1.0f,   1.0f, -1.0f, -1.0f,
+
+    -1.0f, -1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,   1.0f,  1.0f,  1.0f,
+     1.0f,  1.0f,  1.0f,   1.0f, -1.0f,  1.0f,  -1.0f, -1.0f,  1.0f,
+
+    -1.0f,  1.0f, -1.0f,   1.0f,  1.0f, -1.0f,   1.0f,  1.0f,  1.0f,
+     1.0f,  1.0f,  1.0f,  -1.0f,  1.0f,  1.0f,  -1.0f,  1.0f, -1.0f,
+
+    -1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f, -1.0f,
+     1.0f, -1.0f, -1.0f,  -1.0f, -1.0f,  1.0f,   1.0f, -1.0f,  1.0f
+};
+```
+
+Upload to a `VAO`/`VBO` with `glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr)` and draw 36 vertices with `glDrawArrays(GL_TRIANGLES, 0, 36)`.
+
+### 7.4 Skybox Shaders (`shaders/skybox.vert` & `shaders/skybox.frag`)
+
+In `skybox.vert`, output `pos.xyww` so after perspective division `z / w = 1.0` — placing the skybox at the far plane behind all scene geometry:
+
+```glsl
+#version 330 core
+
+layout (location = 0) in vec3 aPos;
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+
+out vec3 vTexDir;
+
+void main()
+{
+    vTexDir = aPos;
+    vec4 pos = uProjection * uView * vec4(aPos, 1.0);
+    gl_Position = pos.xyww;
+}
+```
+
+In `skybox.frag`, sample the `samplerCube` directly using the 3D direction vector:
+
+```glsl
+#version 330 core
+
+in vec3 vTexDir;
+
+uniform samplerCube uSkybox;
+
+out vec4 FragColor;
+
+void main()
+{
+    FragColor = texture(uSkybox, vTexDir);
+}
+```
+
+### 7.5 Rendering Order & Removing Camera Translation
+
+Render the skybox **last** in your frame (after `boxRenderer.render(...)` and your `particleRenderer.render(...)`, before any transparent glass box walls if you add them later). Two crucial details:
+
+1. **Strip translation from `view`:** Convert `view` to `mat3` and back to `mat4` (`glm::mat4 skyView = glm::mat4(glm::mat3(view));`) so orbiting rotates the sky, while zooming or panning never moves you closer to a skybox wall.
+2. **Use `GL_LEQUAL` depth testing:** Because `gl_Position.z` equals `1.0` after perspective divide, `GL_LESS` (OpenGL's default) would reject every skybox pixel against the cleared depth buffer (`1.0`).
+
+```cpp
+void Skybox::render(const Shader& shader, const glm::mat4& view, const glm::mat4& projection) const
+{
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+
+    shader.use();
+    // Keep only camera rotation, remove translation
+    shader.setMat4("uView", glm::mat4(glm::mat3(view)));
+    shader.setMat4("uProjection", projection);
+    shader.setInt("uSkybox", 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, cubemapTex_);
+
+    glBindVertexArray(vao_);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+    glBindVertexArray(0);
+
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+}
+```
+
+### 7.6 Bonus: Reflecting the Skybox on Your Fluid
+
+Once `cubemapTex_` is loaded, you can bind the exact same cubemap texture on texture unit `1` during `ParticleRenderer::render(...)` and blend a subtle Fresnel sky reflection into `shaders/particle.frag`:
+
+```glsl
+// In particle.frag (with normal and view-space position, or world-space inverse view)
+vec3 viewDir = normalize(-vViewPos);
+vec3 reflView = reflect(-viewDir, normal);
+// Transform reflection vector back to world space using mat3(uInvView)
+vec3 reflWorld = mat3(uInvView) * reflView;
+vec3 skyColor = texture(uSkybox, reflWorld).rgb;
+
+float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
+color = mix(color, skyColor, 0.45 * fresnel);
+```
+
+---
+
+## 8. Milestone 6 — Polish & Next Steps
+
+Once the core SPH simulation and skybox are running smoothly inside the orbitable box, here are rewarding upgrades to tackle next:
 
 1. **Interactive Controls in `main.cpp`:**
    - `Space`: Pause / resume simulation.
    - `Backspace`: Reset particles to initial dam-break state.
    - `G` or arrow keys: Tilt gravity vector so you can slosh water around the box.
 2. **Translucent Glass Box Walls:**
-   - Add 6 semi-transparent quads to `BoxRenderer` (rendered *after* opaque particles with `glDepthMask(GL_FALSE)` and `GL_BLEND` enabled) so the box reads as a glass tank.
+   - Add 6 semi-transparent quads to `BoxRenderer` (rendered *after* opaque particles and the skybox, with `glDepthMask(GL_FALSE)` and `GL_BLEND` enabled) so the box reads as a glass tank.
 3. **Better Incompressibility (PBF / WCSPH):**
    - Upgrade from standard SPH to **Position Based Fluids (PBF)** (Macklin & Müller 2013) — PBF lets you take larger `1/60s` timesteps without pressure explosions.
 4. **Fluid Surface Rendering (Advanced):**
-   - **Screen-Space Fluid Rendering (SSFR):** Render particle depths to an FBO, apply bilateral Gaussian blur in screen space to smooth spheres into a continuous sheet, reconstruct normals, and shade with Fresnel reflection + refraction.
+   - **Screen-Space Fluid Rendering (SSFR):** Render particle depths to an FBO, apply bilateral Gaussian blur in screen space to smooth spheres into a continuous sheet, reconstruct normals, and shade with Fresnel reflection (sampling `uSkybox`) + refraction.
    - **Marching Cubes:** Sample density onto a 3D voxel grid and extract an actual triangle mesh.
 
 ---
 
-## 8. Troubleshooting Checklist
+## 9. Troubleshooting Checklist
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
@@ -430,3 +666,5 @@ Once the core SPH simulation is running smoothly inside the orbitable box, here 
 | Fluid feels like compressible smoke | `stiffness` too low for `restDensity` | Increase `stiffness`, reduce `fixedDt`, or use Tait EOS. |
 | Particles fall through the floor | Missing wall clamp or `particleRadius` = 0 | Clamp position to `[minBounds + r, maxBounds - r]` after integrating position. |
 | Frame rate drops when window is moved | Accumulated `deltaTime` spikes | Always cap frame `deltaTime` (e.g. `std::min(deltaTime, 0.05f)`). |
+| Skybox does not appear at all | `glDepthFunc(GL_LEQUAL)` not set, or `pos.xyww` missing | Draw skybox with `glDepthFunc(GL_LEQUAL)` and `gl_Position = pos.xyww;`. |
+| Skybox faces look upside down or seams are visible | `stbi_set_flip_vertically_on_load(true)` left on, or seam filtering off | Set `stbi_set_flip_vertically_on_load(false)`, use `GL_CLAMP_TO_EDGE`, and call `glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS)`. |
