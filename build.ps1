@@ -20,10 +20,17 @@ if (-not $cmakeCmd) {
 }
 
 $buildDir = Join-Path $PSScriptRoot "build"
-$needsConfigure = -not (Test-Path (Join-Path $buildDir "CMakeCache.txt"))
+$cachePath = Join-Path $buildDir "CMakeCache.txt"
+$needsConfigure = -not (Test-Path $cachePath)
 
 $ninjaCmd = Get-Command ninja -ErrorAction SilentlyContinue
 if ($ninjaCmd -and (Test-Path $vcvars)) {
+    if (-not $needsConfigure) {
+        $cacheContent = Get-Content $cachePath -Raw
+        if ($cacheContent -notmatch "(?m)^CMAKE_BUILD_TYPE:STRING=$Config\r?$") {
+            $needsConfigure = $true
+        }
+    }
     $configurePart = ""
     if ($needsConfigure) {
         $configurePart = "cmake -S `"$PSScriptRoot`" -B `"$buildDir`" -G Ninja -DCMAKE_BUILD_TYPE=$Config && "
