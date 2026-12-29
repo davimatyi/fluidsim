@@ -1100,3 +1100,765 @@ vec3 color = mix(litWater, skyColor, fresnel) + vec3(spec);
 | Fluid compresses like gas | `stiffness_` too low for `restDensity_` | `src/FluidSimulation.hpp`: increase `stiffness_` (while keeping `fixedDt` inside CFL). |
 | Low FPS in Release build | `sqrt` called before `r2` check, single-threaded SPH loops, or `std::cout` every frame | `src/FluidSimulation.cpp` (`r2 >= h2` check + OpenMP `/openmp`), `src/main.cpp` (throttle console prints). |
 | Skybox reflection doesn't work / `GL_INVALID_ENUM` | Passed `GL_TEXTURE1` to `glBindTexture` instead of `glActiveTexture(GL_TEXTURE1)` + `GL_TEXTURE_CUBE_MAP` | `src/ParticleRenderer.cpp`: call `glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP, skyboxTexture);`. |
+
+
+---
+
+## 9. Milestone 7 — Translucent Fluid Surface (Screen-Space Fluid Rendering)
+
+Rendering individual spheres makes the motion clear while debugging, but real water looks like one continuous, glossy, translucent volume. Because OpenGL 3.3 Core does not have compute shaders (added in 4.3), the fastest and cleanest way to turn your particles into real liquid on an Intel Iris Xe GPU is **Screen-Space Fluid Rendering (SSFR)**.
+
+Instead of building a 3D triangle mesh on the CPU every frame, SSFR renders the fluid in **5 GPU passes**:
+1. **Background Scene Pass (`sceneFbo_`):** Render your `BoxRenderer` and `Skybox` into an offscreen color + depth texture so the fluid can refract what is behind it.
+2. **Fluid Depth Pass (`depthFbo_`):** Render slightly oversized spheres (`1.45 * particleRadius`) into a `GL_R32F` linear-depth texture (`-viewPos.z`).
+3. **Bilateral Depth Blur (`blurFboA_` / `blurFboB_`):** Smooth the depth map horizontally and vertically so adjacent spheres fuse into one continuous surface while keeping outer silhouettes sharp.
+4. **Fluid Thickness Pass (`thicknessFbo_`):** Accumulate additive (`GL_ONE, GL_ONE`) particle thickness into a `GL_R16F` texture so shallow splashes look clear and deep pools look rich blue.
+5. **Composite Pass (Screen):** Reconstruct surface normals from the smoothed depth, apply **Beer-Lambert absorption** from thickness, **refract** `sceneFbo_`, and blend **Fresnel skybox reflection + specular highlights**.
+
+---
+
+### Step 9.1 — Register `FluidSurfaceRenderer` in CMake and Declare the Class
+**File to edit:** `CMakeLists.txt`
+
+Add `src/FluidSurfaceRenderer.cpp` inside `add_executable(fluidsim ...)`:
+
+```cmake
+add_executable(fluidsim
+    src/main.cpp
+    src/Shader.cpp
+    src/OrbitCamera.cpp
+    src/BoxRenderer.cpp
+    src/FluidSimulation.cpp
+    src/ParticleRenderer.cpp
+    src/FluidSurfaceRenderer.cpp
+    src/Skybox.cpp
+)
+```
+
+**File to create:** `src/FluidSurfaceRenderer.hpp`
+
+```cpp
+#pragma once
+
+#include <glad/glad.h>
+#include <glm/glm.hpp>
+#include <cstddef>
+#include <vector>
+
+class Shader;
+struct Particle;
+
+class FluidSurfaceRenderer
+{
+public:
+    FluidSurfaceRenderer() = default;
+    ~FluidSurfaceRenderer();
+
+    FluidSurfaceRenderer(const FluidSurfaceRenderer&) = delete;
+    FluidSurfaceRenderer& operator=(const FluidSurfaceRenderer&) = delete;
+
+    void init(std::size_t maxParticles, int width, int height);
+    void resize(int width, int height);
+
+    // Call before drawing BoxRenderer and Skybox so they render into sceneFbo_
+    void beginScenePass(int width, int height);
+
+    // Runs Passes 2-5 and composites the translucent fluid onto the default framebuffer (0)
+    void renderFluid(
+        const Shader& depthShader,
+        const Shader& blurShader,
+        const Shader& thicknessShader,
+        const Shader& compositeShader,
+        const std::vector<Particle>& particles,
+        float particleRadius,
+        const glm::mat4& view,
+        const glm::mat4& projection,
+        GLuint skyboxTexture
+    );
+
+private:
+    int width_ = 0;
+    int height_ = 0;
+    std::size_t maxParticles_ = 0;
+
+    // Particle position VBO + empty VAO for fullscreen triangle passes
+    GLuint particleVao_ = 0;
+    GLuint particleVbo_ = 0;
+    GLuint quadVao_ = 0;
+    std::vector<glm::vec3> posBuffer_;
+
+    // Pass 1: background scene (box + grid + skybox)
+    GLuint sceneFbo_ = 0;
+    GLuint sceneColorTex_ = 0;
+    GLuint sceneDepthTex_ = 0;
+
+    // Pass 2: raw fluid linear depth (GL_R32F) + hardware depth buffer
+    GLuint depthFbo_ = 0;
+    GLuint depthTex_ = 0;
+    GLuint depthRbo_ = 0;
+
+    // Pass 3: ping-pong FBOs for separable bilateral blur
+    GLuint blurFboA_ = 0;
+    GLuint blurTexA_ = 0;
+    GLuint blurFboB_ = 0;
+    GLuint blurTexB_ = 0;
+
+    // Pass 4: additive fluid thickness (GL_R16F)
+    GLuint thicknessFbo_ = 0;
+    GLuint thicknessTex_ = 0;
+
+    void createFramebuffers(int width, int height);
+    void destroyFramebuffers();
+};
+```
+
+---
+
+### Step 9.2 — Implement FBO Setup & Multi-Pass Rendering
+**File to create:** `src/FluidSurfaceRenderer.cpp`
+
+> **Important OpenGL 3.3 Core details handled here:**
+> - `GL_R32F` depth textures use `GL_NEAREST` filtering so background `0.0` pixels never bleed into foreground fluid edges.
+> - `GL_BLEND` is disabled during depth, blur, and composite passes (because `main.cpp` enables alpha blending globally!) and set to additive `GL_ONE, GL_ONE` only during the thickness pass.
+> - Even a bufferless fullscreen triangle needs a bound VAO (`quadVao_`) in Core Profile.
+
+```cpp
+#include "FluidSurfaceRenderer.hpp"
+#include "FluidSimulation.hpp"
+#include "Shader.hpp"
+
+#include <algorithm>
+#include <iostream>
+
+namespace
+{
+GLuint createColorTexture(int width, int height, GLint internalFormat, GLenum format, GLenum type, GLint filter)
+{
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return tex;
+}
+} // namespace
+
+FluidSurfaceRenderer::~FluidSurfaceRenderer()
+{
+    destroyFramebuffers();
+    if (particleVbo_ != 0) glDeleteBuffers(1, &particleVbo_);
+    if (particleVao_ != 0) glDeleteVertexArrays(1, &particleVao_);
+    if (quadVao_ != 0) glDeleteVertexArrays(1, &quadVao_);
+}
+
+void FluidSurfaceRenderer::init(std::size_t maxParticles, int width, int height)
+{
+    maxParticles_ = maxParticles;
+    posBuffer_.reserve(maxParticles_);
+
+    glGenVertexArrays(1, &particleVao_);
+    glGenBuffers(1, &particleVbo_);
+    glBindVertexArray(particleVao_);
+    glBindBuffer(GL_ARRAY_BUFFER, particleVbo_);
+    glBufferData(
+        GL_ARRAY_BUFFER,
+        static_cast<GLsizeiptr>(maxParticles_ * sizeof(glm::vec3)),
+        nullptr,
+        GL_DYNAMIC_DRAW
+    );
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(glm::vec3), nullptr);
+    glEnableVertexAttribArray(0);
+    glBindVertexArray(0);
+
+    // Empty VAO for gl_VertexID fullscreen triangle
+    glGenVertexArrays(1, &quadVao_);
+
+    createFramebuffers(width > 0 ? width : 1, height > 0 ? height : 1);
+}
+
+void FluidSurfaceRenderer::resize(int width, int height)
+{
+    if (width <= 0 || height <= 0) return;
+    if (width == width_ && height == height_) return;
+
+    destroyFramebuffers();
+    createFramebuffers(width, height);
+}
+
+void FluidSurfaceRenderer::createFramebuffers(int width, int height)
+{
+    width_ = width;
+    height_ = height;
+
+    // 1. Background scene FBO (color + depth texture)
+    sceneColorTex_ = createColorTexture(width_, height_, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_LINEAR);
+    sceneDepthTex_ = createColorTexture(width_, height_, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_FLOAT, GL_NEAREST);
+
+    glGenFramebuffers(1, &sceneFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, sceneColorTex_, 0);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sceneDepthTex_, 0);
+
+    // 2. Fluid linear depth FBO (GL_R32F + depth renderbuffer)
+    depthTex_ = createColorTexture(width_, height_, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    glGenRenderbuffers(1, &depthRbo_);
+    glBindRenderbuffer(GL_RENDERBUFFER, depthRbo_);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width_, height_);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    glGenFramebuffers(1, &depthFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, depthFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, depthTex_, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depthRbo_);
+
+    // 3. Ping-pong blur FBOs (GL_R32F)
+    blurTexA_ = createColorTexture(width_, height_, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    glGenFramebuffers(1, &blurFboA_);
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFboA_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blurTexA_, 0);
+
+    blurTexB_ = createColorTexture(width_, height_, GL_R32F, GL_RED, GL_FLOAT, GL_NEAREST);
+    glGenFramebuffers(1, &blurFboB_);
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFboB_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, blurTexB_, 0);
+
+    // 4. Additive thickness FBO (GL_R16F)
+    thicknessTex_ = createColorTexture(width_, height_, GL_R16F, GL_RED, GL_FLOAT, GL_LINEAR);
+    glGenFramebuffers(1, &thicknessFbo_);
+    glBindFramebuffer(GL_FRAMEBUFFER, thicknessFbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, thicknessTex_, 0);
+
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    {
+        std::cerr << "[FluidSurfaceRenderer] Incomplete framebuffer!\n";
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void FluidSurfaceRenderer::destroyFramebuffers()
+{
+    if (sceneFbo_ != 0) glDeleteFramebuffers(1, &sceneFbo_);
+    if (sceneColorTex_ != 0) glDeleteTextures(1, &sceneColorTex_);
+    if (sceneDepthTex_ != 0) glDeleteTextures(1, &sceneDepthTex_);
+
+    if (depthFbo_ != 0) glDeleteFramebuffers(1, &depthFbo_);
+    if (depthTex_ != 0) glDeleteTextures(1, &depthTex_);
+    if (depthRbo_ != 0) glDeleteRenderbuffers(1, &depthRbo_);
+
+    if (blurFboA_ != 0) glDeleteFramebuffers(1, &blurFboA_);
+    if (blurTexA_ != 0) glDeleteTextures(1, &blurTexA_);
+    if (blurFboB_ != 0) glDeleteFramebuffers(1, &blurFboB_);
+    if (blurTexB_ != 0) glDeleteTextures(1, &blurTexB_);
+
+    if (thicknessFbo_ != 0) glDeleteFramebuffers(1, &thicknessFbo_);
+    if (thicknessTex_ != 0) glDeleteTextures(1, &thicknessTex_);
+
+    sceneFbo_ = sceneColorTex_ = sceneDepthTex_ = 0;
+    depthFbo_ = depthTex_ = depthRbo_ = 0;
+    blurFboA_ = blurTexA_ = blurFboB_ = blurTexB_ = 0;
+    thicknessFbo_ = thicknessTex_ = 0;
+}
+
+void FluidSurfaceRenderer::beginScenePass(int width, int height)
+{
+    resize(width, height);
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneFbo_);
+    glViewport(0, 0, width_, height_);
+    glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+}
+
+void FluidSurfaceRenderer::renderFluid(
+    const Shader& depthShader,
+    const Shader& blurShader,
+    const Shader& thicknessShader,
+    const Shader& compositeShader,
+    const std::vector<Particle>& particles,
+    float particleRadius,
+    const glm::mat4& view,
+    const glm::mat4& projection,
+    GLuint skyboxTexture)
+{
+    const std::size_t count = std::min(particles.size(), maxParticles_);
+    posBuffer_.resize(count);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        posBuffer_[i] = particles[i].position;
+    }
+
+    if (count > 0)
+    {
+        glBindBuffer(GL_ARRAY_BUFFER, particleVbo_);
+        glBufferSubData(
+            GL_ARRAY_BUFFER,
+            0,
+            static_cast<GLsizeiptr>(count * sizeof(glm::vec3)),
+            posBuffer_.data()
+        );
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    // Visual radius slightly larger than collision radius so adjacent spheres merge cleanly
+    const float surfaceRadius = particleRadius * 1.45f;
+    const glm::vec2 texelSize(1.0f / static_cast<float>(width_), 1.0f / static_cast<float>(height_));
+
+    // --- Pass 2: Render fluid sphere linear depth into depthFbo_ ---
+    glDisable(GL_BLEND);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, depthFbo_);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f); // 0.0 marks background (no fluid)
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    if (count > 0)
+    {
+        depthShader.use();
+        depthShader.setMat4("uView", view);
+        depthShader.setMat4("uProjection", projection);
+        depthShader.setFloat("uParticleRadius", surfaceRadius);
+        depthShader.setFloat("uViewportHeight", static_cast<float>(height_));
+
+        glBindVertexArray(particleVao_);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
+        glBindVertexArray(0);
+    }
+
+    // --- Pass 3: Separable Bilateral Depth Smoothing (Horizontal -> Vertical) ---
+    glDisable(GL_DEPTH_TEST);
+    glBindVertexArray(quadVao_);
+
+    blurShader.use();
+    blurShader.setInt("uDepthTex", 0);
+    blurShader.setInt("uBlurRadius", 10);
+    blurShader.setFloat("uDepthFalloff", 0.035f);
+
+    // 3a. Horizontal pass: depthTex_ -> blurTexA_
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFboA_);
+    blurShader.setVec2("uBlurDir", glm::vec2(texelSize.x, 0.0f));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, depthTex_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // 3b. Vertical pass: blurTexA_ -> blurTexB_
+    glBindFramebuffer(GL_FRAMEBUFFER, blurFboB_);
+    blurShader.setVec2("uBlurDir", glm::vec2(0.0f, texelSize.y));
+    glBindTexture(GL_TEXTURE_2D, blurTexA_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // --- Pass 4: Additive Fluid Thickness ---
+    glBindFramebuffer(GL_FRAMEBUFFER, thicknessFbo_);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+
+    if (count > 0)
+    {
+        thicknessShader.use();
+        thicknessShader.setMat4("uView", view);
+        thicknessShader.setMat4("uProjection", projection);
+        thicknessShader.setFloat("uParticleRadius", surfaceRadius * 1.15f);
+        thicknessShader.setFloat("uViewportHeight", static_cast<float>(height_));
+
+        glBindVertexArray(particleVao_);
+        glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
+        glBindVertexArray(0);
+    }
+
+    // --- Pass 5: Composite Translucent Fluid onto Default Framebuffer ---
+    glDisable(GL_BLEND);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, width_, height_);
+
+    compositeShader.use();
+    compositeShader.setMat4("uProjection", projection);
+    compositeShader.setMat4("uInvView", glm::inverse(view));
+    compositeShader.setVec2("uTexelSize", texelSize);
+    compositeShader.setInt("uSmoothDepth", 0);
+    compositeShader.setInt("uThickness", 1);
+    compositeShader.setInt("uSceneColor", 2);
+    compositeShader.setInt("uSceneDepth", 3);
+    compositeShader.setInt("uSkybox", 4);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, blurTexB_);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, thicknessTex_);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, sceneColorTex_);
+    glActiveTexture(GL_TEXTURE3);
+    glBindTexture(GL_TEXTURE_2D, sceneDepthTex_);
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, skyboxTexture);
+
+    glBindVertexArray(quadVao_);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+
+    // Restore global OpenGL state expected by the rest of the app
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+```
+
+*(Note: `Shader.hpp` already has `setInt`, `setFloat`, `setMat4`. Add `setVec2(const std::string& name, const glm::vec2& value) const` to `src/Shader.hpp` and `src/Shader.cpp` using `glUniform2fv(..., 1, glm::value_ptr(value));` so `uBlurDir` and `uTexelSize` compile cleanly!)*
+
+---
+
+### Step 9.3 — Write the Shared Fullscreen Triangle Vertex Shader
+**File to create:** `shaders/fullscreen.vert`
+
+```glsl
+#version 330 core
+
+out vec2 vUv;
+
+void main()
+{
+    // Generates a single triangle covering the entire [-1, 1] screen from gl_VertexID (0, 1, 2)
+    float x = -1.0 + float((gl_VertexID & 1) << 2);
+    float y = -1.0 + float((gl_VertexID & 2) << 1);
+    vUv = vec2(x, y) * 0.5 + 0.5;
+    gl_Position = vec4(x, y, 0.0, 1.0);
+}
+```
+
+---
+
+### Step 9.4 — Write the Fluid Depth Shaders (Pass 2)
+**File to create:** `shaders/fluid_depth.vert`
+
+```glsl
+#version 330 core
+
+layout (location = 0) in vec3 aPos;
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform float uParticleRadius;
+uniform float uViewportHeight;
+
+out vec3 vViewPos;
+
+void main()
+{
+    vec4 viewPos = uView * vec4(aPos, 1.0);
+    vViewPos = viewPos.xyz;
+    gl_Position = uProjection * viewPos;
+
+    float dist = max(-viewPos.z, 0.05);
+    gl_PointSize = (uParticleRadius * uViewportHeight * uProjection[1][1]) / dist;
+}
+```
+
+**File to create:** `shaders/fluid_depth.frag`
+
+```glsl
+#version 330 core
+
+in vec3 vViewPos;
+
+uniform mat4 uProjection;
+uniform float uParticleRadius;
+
+layout (location = 0) out float outLinearDepth;
+
+void main()
+{
+    vec2 coord = gl_PointCoord * 2.0 - 1.0;
+    coord.y = -coord.y;
+
+    float r2 = dot(coord, coord);
+    if (r2 > 1.0)
+        discard;
+
+    float z = sqrt(1.0 - r2);
+    vec3 viewSurface = vViewPos + vec3(coord, z) * uParticleRadius;
+
+    // Store positive eye-space distance (-z > 0) for bilateral smoothing
+    outLinearDepth = -viewSurface.z;
+
+    vec4 clipPos = uProjection * vec4(viewSurface, 1.0);
+    gl_FragDepth = (clipPos.z / clipPos.w) * 0.5 + 0.5;
+}
+```
+
+---
+
+### Step 9.5 — Write the Bilateral Depth Blur Shader (Pass 3)
+**File to create:** `shaders/fluid_blur.frag`
+
+A standard Gaussian blur smears fluid depth into `0.0` sky pixels, creating dark outlines. A **bilateral** filter rejects neighbor samples whose depth jumps abruptly across a silhouette edge:
+
+```glsl
+#version 330 core
+
+in vec2 vUv;
+
+uniform sampler2D uDepthTex;
+uniform vec2 uBlurDir;
+uniform int uBlurRadius;
+uniform float uDepthFalloff;
+
+layout (location = 0) out float outDepth;
+
+void main()
+{
+    float centerDepth = texture(uDepthTex, vUv).r;
+    if (centerDepth <= 0.0)
+    {
+        outDepth = 0.0;
+        return;
+    }
+
+    float sum = 0.0;
+    float weightSum = 0.0;
+    float sigmaSpatial = float(uBlurRadius) * 0.5;
+
+    for (int i = -uBlurRadius; i <= uBlurRadius; ++i)
+    {
+        float sampleDepth = texture(uDepthTex, vUv + uBlurDir * float(i)).r;
+        if (sampleDepth <= 0.0) continue;
+
+        float r = float(i) / sigmaSpatial;
+        float wSpatial = exp(-0.5 * r * r);
+
+        float dz = (sampleDepth - centerDepth) / uDepthFalloff;
+        float wRange = exp(-0.5 * dz * dz);
+
+        float w = wSpatial * wRange;
+        sum += sampleDepth * w;
+        weightSum += w;
+    }
+
+    outDepth = (weightSum > 0.0) ? (sum / weightSum) : centerDepth;
+}
+```
+
+---
+
+### Step 9.6 — Write the Additive Thickness Shaders (Pass 4)
+**File to create:** `shaders/fluid_thickness.vert`
+
+```glsl
+#version 330 core
+
+layout (location = 0) in vec3 aPos;
+
+uniform mat4 uView;
+uniform mat4 uProjection;
+uniform float uParticleRadius;
+uniform float uViewportHeight;
+
+void main()
+{
+    vec4 viewPos = uView * vec4(aPos, 1.0);
+    gl_Position = uProjection * viewPos;
+
+    float dist = max(-viewPos.z, 0.05);
+    gl_PointSize = (uParticleRadius * uViewportHeight * uProjection[1][1]) / dist;
+}
+```
+
+**File to create:** `shaders/fluid_thickness.frag`
+
+```glsl
+#version 330 core
+
+layout (location = 0) out float outThickness;
+
+void main()
+{
+    vec2 coord = gl_PointCoord * 2.0 - 1.0;
+    float r2 = dot(coord, coord);
+    if (r2 > 1.0)
+        discard;
+
+    // Smooth sphere chord thickness weighted so pooled water accumulates ~1.0 - 4.0
+    outThickness = sqrt(1.0 - r2) * 0.06;
+}
+```
+
+---
+
+### Step 9.7 — Write the Translucent Composite Shader (Pass 5)
+**File to create:** `shaders/fluid_composite.frag`
+
+This shader turns the smoothed depth + thickness into translucent, refractive, reflective liquid:
+
+```glsl
+#version 330 core
+
+in vec2 vUv;
+
+uniform sampler2D uSmoothDepth;
+uniform sampler2D uThickness;
+uniform sampler2D uSceneColor;
+uniform sampler2D uSceneDepth;
+uniform samplerCube uSkybox;
+
+uniform mat4 uProjection;
+uniform mat4 uInvView;
+uniform vec2 uTexelSize;
+
+out vec4 FragColor;
+
+// Reconstruct view-space position from UV and positive linear eye-space depth
+vec3 uvToViewPos(vec2 uv, float linearDepth)
+{
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(
+        ndc.x * linearDepth / uProjection[0][0],
+        ndc.y * linearDepth / uProjection[1][1],
+        -linearDepth
+    );
+}
+
+void main()
+{
+    vec3 bgColor = texture(uSceneColor, vUv).rgb;
+    float depth = texture(uSmoothDepth, vUv).r;
+
+    // Background pixel (no fluid)
+    if (depth <= 0.0)
+    {
+        FragColor = vec4(bgColor, 1.0);
+        return;
+    }
+
+    vec3 viewPos = uvToViewPos(vUv, depth);
+
+    // Respect background depth so front box wireframe edges stay in front of the fluid
+    vec4 clipPos = uProjection * vec4(viewPos, 1.0);
+    float fluidNdcZ = (clipPos.z / clipPos.w) * 0.5 + 0.5;
+    float bgDepth = texture(uSceneDepth, vUv).r;
+    if (fluidNdcZ >= bgDepth)
+    {
+        FragColor = vec4(bgColor, 1.0);
+        return;
+    }
+
+    // Edge-aware finite differences to reconstruct smooth view-space surface normal
+    float dRight = texture(uSmoothDepth, vUv + vec2(uTexelSize.x, 0.0)).r;
+    float dLeft  = texture(uSmoothDepth, vUv - vec2(uTexelSize.x, 0.0)).r;
+    float dUp    = texture(uSmoothDepth, vUv + vec2(0.0, uTexelSize.y)).r;
+    float dDown  = texture(uSmoothDepth, vUv - vec2(0.0, uTexelSize.y)).r;
+
+    vec3 ddx = (dRight > 0.0 && (dLeft <= 0.0 || abs(dRight - depth) < abs(depth - dLeft)))
+        ? (uvToViewPos(vUv + vec2(uTexelSize.x, 0.0), dRight) - viewPos)
+        : (dLeft > 0.0 ? (viewPos - uvToViewPos(vUv - vec2(uTexelSize.x, 0.0), dLeft)) : vec3(1.0, 0.0, 0.0));
+
+    vec3 ddy = (dUp > 0.0 && (dDown <= 0.0 || abs(dUp - depth) < abs(depth - dDown)))
+        ? (uvToViewPos(vUv + vec2(0.0, uTexelSize.y), dUp) - viewPos)
+        : (dDown > 0.0 ? (viewPos - uvToViewPos(vUv - vec2(0.0, uTexelSize.y), dDown)) : vec3(0.0, 1.0, 0.0));
+
+    vec3 normal = normalize(cross(ddx, ddy));
+    if (normal.z < 0.0) normal = -normal; // Ensure normal faces the camera
+
+    // 1. Refraction: offset background UV by surface normal and thickness
+    float thickness = texture(uThickness, vUv).r;
+    vec2 refractOffset = normal.xy * clamp(thickness * 0.04, 0.005, 0.06);
+    vec2 refractUv = clamp(vUv - refractOffset, vec2(0.001), vec2(0.999));
+    vec3 refractedScene = texture(uSceneColor, refractUv).rgb;
+
+    // 2. Beer-Lambert light absorption: red absorbs fastest, blue slowest
+    vec3 absorption = exp(-thickness * vec3(1.15, 0.42, 0.14));
+    vec3 deepTint = vec3(0.04, 0.24, 0.52);
+    vec3 transmitted = mix(deepTint, refractedScene * absorption, clamp(absorption.b, 0.15, 1.0));
+
+    // 3. Fresnel skybox reflection (Schlick approximation)
+    vec3 viewDir = normalize(-viewPos);
+    vec3 reflView = reflect(-viewDir, normal);
+    vec3 reflWorld = mat3(uInvView) * reflView;
+    vec3 skyColor = texture(uSkybox, reflWorld).rgb;
+
+    float fresnel = 0.04 + 0.90 * pow(1.0 - max(dot(normal, viewDir), 0.0), 4.0);
+
+    // 4. Crisp specular highlight from key light
+    vec3 lightDir = normalize(vec3(0.4, 0.8, 0.6));
+    float spec = pow(max(dot(reflView, lightDir), 0.0), 64.0) * 0.75;
+
+    vec3 finalColor = mix(transmitted, skyColor, fresnel) + vec3(spec);
+    FragColor = vec4(finalColor, 1.0);
+}
+```
+
+---
+
+### Step 9.8 — Wire `FluidSurfaceRenderer` into `Shader` & `main.cpp`
+**Files to edit:** `src/Shader.hpp`, `src/Shader.cpp`, `src/main.cpp`
+
+1. **Add `setVec2` to `Shader`:**
+   - In `src/Shader.hpp`: add `void setVec2(const std::string& name, const glm::vec2& value) const;`
+   - In `src/Shader.cpp`:
+     ```cpp
+     void Shader::setVec2(const std::string& name, const glm::vec2& value) const
+     {
+         glUniform2fv(glGetUniformLocation(programId_, name.c_str()), 1, glm::value_ptr(value));
+     }
+     ```
+2. **In `src/main.cpp`:**
+   - Add `#include "FluidSurfaceRenderer.hpp"` and add `bool showFluidSurface = true;` inside `struct AppState` (toggle it with `GLFW_KEY_V` in `keyCallback` so you can compare individual particles vs. the continuous translucent fluid live!).
+   - Load the 4 surface shaders and initialize `FluidSurfaceRenderer` after `particleRenderer.init(...)`:
+     ```cpp
+     Shader depthShader(resolveShaderPath("fluid_depth.vert"), resolveShaderPath("fluid_depth.frag"));
+     Shader blurShader(resolveShaderPath("fullscreen.vert"), resolveShaderPath("fluid_blur.frag"));
+     Shader thicknessShader(resolveShaderPath("fluid_thickness.vert"), resolveShaderPath("fluid_thickness.frag"));
+     Shader compositeShader(resolveShaderPath("fullscreen.vert"), resolveShaderPath("fluid_composite.frag"));
+
+     FluidSurfaceRenderer surfaceRenderer;
+     surfaceRenderer.init(fluidSim.getParticles().size(), state.width, state.height);
+     ```
+   - Update the render section of the main loop:
+     ```cpp
+     if (state.showFluidSurface)
+     {
+         // Pass 1: draw box, floor grid, and skybox into offscreen sceneFbo_
+         surfaceRenderer.beginScenePass(state.width, state.height);
+         boxRenderer.render(boxShader, view, projection);
+         skybox.render(skyboxShader, view, projection);
+
+         // Passes 2-5: render continuous translucent fluid and composite to screen
+         surfaceRenderer.renderFluid(
+             depthShader,
+             blurShader,
+             thicknessShader,
+             compositeShader,
+             fluidSim.getParticles(),
+             fluidSim.getParticleRadius(),
+             view,
+             projection,
+             skybox.getCubemapTexture()
+         );
+     }
+     else
+     {
+         glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
+         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         boxRenderer.render(boxShader, view, projection);
+         particleRenderer.render(
+             particleShader,
+             fluidSim.getParticles(),
+             fluidSim.getParticleRadius(),
+             view,
+             projection,
+             state.height,
+             skybox.getCubemapTexture()
+         );
+         skybox.render(skyboxShader, view, projection);
+     }
+     ```
+
+> **Tuning Tips Once Running:**
+> - **Too blobby / merged into one thick jelly?** Lower `surfaceRadius` (e.g. `1.25f * particleRadius`) or reduce `uBlurRadius` (`6`–`8`) in `FluidSurfaceRenderer::renderFluid`.
+> - **Individual bumps still visible?** Increase `uBlurRadius` (`12`–`14`) or run two iterations of the horizontal/vertical bilateral blur.
+> - **Want clearer or deeper water?** Adjust the Beer-Lambert RGB absorption coefficients `vec3(1.15, 0.42, 0.14)` and `0.06` thickness scale in `fluid_thickness.frag` / `fluid_composite.frag`.
