@@ -1069,8 +1069,13 @@ vec3 reflView = reflect(-viewDir, normal);
 vec3 reflWorld = mat3(uInvView) * reflView;
 vec3 skyColor = texture(uSkybox, reflWorld).rgb;
 
-float fresnel = pow(1.0 - max(dot(normal, viewDir), 0.0), 3.0);
-color = mix(color, skyColor, 0.45 * fresnel);
+// Include a base reflectivity (0.20) so small spheres visibly reflect the skybox
+// even near their center, ramping up to 0.90 at grazing edges
+float fresnel = 0.20 + 0.70 * pow(1.0 - max(dot(normal, viewDir), 0.0), 2.5);
+float spec = pow(max(dot(reflView, lightDir), 0.0), 32.0) * 0.45;
+
+vec3 litWater = baseColor * (ambient + 0.72 * diffuse);
+vec3 color = mix(litWater, skyColor, fresnel) + vec3(spec);
 ```
 
 ### 7.3 Further Upgrades
