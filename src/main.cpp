@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <algorithm>
@@ -265,20 +266,37 @@ int main(int argc, char** argv)
 
     double previousTime = glfwGetTime();
     int frameCount = 0;
-    constexpr float fixedDt = 1.0f / 120.f;
+    constexpr float fixedDt = 1.0f / 240.f;
     float accumulator = 0.0f;
+    float fpsTimer = 0;
+    int prevFrameCount = 0;
 
     while (!glfwWindowShouldClose(window))
     {
         const double currentTime = glfwGetTime();
         const float deltaTime = static_cast<float>(currentTime - previousTime);
         previousTime = currentTime;
-        accumulator += std::min(deltaTime, 0.05f);
-        while(accumulator >= fixedDt)
+        if (!state.paused)
         {
-            fluidSim.step(fixedDt);
-            accumulator -= fixedDt;
+            accumulator += std::min(deltaTime, 0.05f);
+            int substeps = 0;
+            while(accumulator >= fixedDt && substeps < 4)
+            {
+                fluidSim.step(fixedDt);
+                accumulator -= fixedDt;
+                ++substeps;
+            }
         }
+        fpsTimer += deltaTime;
+        if (fpsTimer > 1.f) {
+            fpsTimer = 0;
+            int fps = frameCount - prevFrameCount;
+            prevFrameCount = frameCount;
+            std::ostringstream os;
+            os << "FluidSim - FPS: " << fps;
+            glfwSetWindowTitle(window, os.str().c_str());
+        }
+
 
         glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -304,6 +322,8 @@ int main(int argc, char** argv)
         glfwSwapBuffers(window);
         glfwPollEvents();
 
+        ++frameCount;
+
         if (smokeTest)
         {
             const GLenum err = glGetError();
@@ -314,7 +334,7 @@ int main(int argc, char** argv)
                 glfwTerminate();
                 return 1;
             }
-            if (++frameCount >= 5)
+            if (frameCount >= 5)
             {
                 std::cout << "Smoke test passed (" << frameCount << " frames, OpenGL "
                           << glGetString(GL_VERSION) << ", Renderer: "

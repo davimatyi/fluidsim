@@ -83,7 +83,10 @@ void ParticleRenderer::render(
     shader.setMat4("uInvView", glm::inverse(view));
 
     glBindVertexArray(vao_);
-    glBindTexture(GL_TEXTURE1, skyboxTexture);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_CUBE_MAP, skyboxTexture);
     glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+    glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(0);
 }

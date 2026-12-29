@@ -295,9 +295,11 @@ private:
     std::vector<Particle> particles_;
 
     // Visual & collision radius of each particle
-    float particleRadius_ = 0.028f;
+    float particleRadius_ = 0.034f;
+    float minSep_ = 2.0f * particleRadius_;
+    float maxSpeed_ = 12.0f;
     // Damping on wall bounce (0 = sticks to wall, 1 = perfect elastic bounce)
-    float wallRestitution_ = 0.35f;
+    float wallRestitution_ = 0.10f;
 
     void spawnDamBreak();
     void integrateAndCollide(float dt);
@@ -330,11 +332,11 @@ void FluidSimulation::reset()
 
 void FluidSimulation::spawnDamBreak()
 {
-    // Spawn a 10 x 16 x 12 block (1,920 particles) in one corner of the [-1, 1]^3 box
-    const int countX = 10;
-    const int countY = 16;
-    const int countZ = 12;
-    const float spacing = 0.08f;
+    // Spawn a 12 x 18 x 14 block (3,024 particles) in one corner of the [-1, 1]^3 box
+    const int countX = 12;
+    const int countY = 18;
+    const int countZ = 14;
+    const float spacing = 0.07f;
 
     particles_.reserve(static_cast<size_t>(countX * countY * countZ));
 
@@ -378,6 +380,7 @@ void FluidSimulation::integrateAndCollide(float dt)
 
         // Semi-Implicit Euler: update velocity first, then position using the new velocity
         p.velocity += accel * dt;
+        p.velocity *= 0.998f; // Gentle damping so numerical micro-jitter settles
         p.position += p.velocity * dt;
 
         // Clamp against all 6 faces of the box (axis 0=X, 1=Y, 2=Z)
@@ -397,11 +400,19 @@ void FluidSimulation::integrateAndCollide(float dt)
             else if (p.position[axis] > hi)
             {
                 p.position[axis] = hi;
+                // Check velocity (NOT position!) so inward-moving particles aren't flipped back into the wall
                 if (p.velocity[axis] > 0.0f)
                 {
                     p.velocity[axis] *= -wallRestitution_;
                 }
             }
+        }
+
+        // Safety speed cap to prevent stray particles from launching on extreme collisions
+        const float speed = glm::length(p.velocity);
+        if (speed > maxSpeed_)
+        {
+            p.velocity = (p.velocity / speed) * maxSpeed_;
         }
     }
 }
@@ -679,19 +690,25 @@ void main()
 
 4. **Step with a fixed timestep** and render particles inside the `while (!glfwWindowShouldClose(window))` loop:
    ```cpp
-   constexpr float fixedDt = 1.0f / 120.0f;
+   constexpr float fixedDt = 1.0f / 240.0f;
    float accumulator = 0.0f; // Declare once BEFORE the while loop!
    ```
    Inside the loop (replacing `(void)deltaTime;`):
    ```cpp
-   // Cap deltaTime so dragging the window never causes a huge physics jump
-   accumulator += std::min(deltaTime, 0.05f);
-   while (accumulator >= fixedDt)
+   // Cap deltaTime and substeps so startup or window-dragging never stalls a frame
+   if (!state.paused)
    {
-       fluidSim.step(fixedDt);
-       accumulator -= fixedDt;
+       accumulator += std::min(deltaTime, 0.03f);
+       int substeps = 0;
+       while (accumulator >= fixedDt && substeps < 4)
+       {
+           fluidSim.step(fixedDt);
+           accumulator -= fixedDt;
+           ++substeps;
+       }
    }
    ```
+   *(Tip: If you measure FPS, throttle `std::cout` to once per second or update the window title—printing to the Windows console every frame slows down the render loop.)*
    And render particles right before `skybox.render(...)`:
    ```cpp
    boxRenderer.render(boxShader, view, projection);
@@ -706,7 +723,7 @@ void main()
    skybox.render(skyboxShader, view, projection);
    ```
 
-> **Build & Test Now!** Run the app: you should see 1,920 blue spheres drop to the bottom of the box and bounce slightly before settling flat on the floor. Now you're ready to make them behave like real fluid!
+> **Build & Test Now!** Run the app: you should see 3,024 blue spheres drop to the bottom of the box and bounce slightly before settling flat on the floor. Now you're ready to make them behave like real fluid!
 
 ---
 
@@ -725,12 +742,12 @@ Add these SPH constants and private methods inside `class FluidSimulation`:
 private:
     // ... keep existing bounds, gravity_, particles_, particleRadius_, wallRestitution_ ...
 
-    // SPH parameters (tied to spawn spacing = 0.08f)
-    float smoothingRadius_ = 0.168f;  // h = 2.1 * spacing (~20-40 neighbors)
+    // SPH parameters (tied to spawn spacing = 0.07f)
+    float smoothingRadius_ = 0.147f;  // h = 2.1 * spacing (~20-40 neighbors)
     float restDensity_     = 1000.0f; // rho_0 (water)
-    float particleMass_    = 0.512f;  // m = restDensity * spacing^3
-    float stiffness_       = 18.0f;   // Gas constant k (increase if fluid feels too squishy)
-    float viscosity_       = 0.08f;   // Dynamic viscosity mu
+    float particleMass_    = 0.343f;  // m = restDensity * spacing^3
+    float stiffness_       = 55.0f;   // Gas constant k (keeps CFL safe at fixedDt = 1/240)
+    float viscosity_       = 2.0f;    // Dynamic viscosity mu (enough damping to settle calmly)
 
     // Precomputed 3D kernel constants
     float poly6Coeff_     = 0.0f;
@@ -801,6 +818,7 @@ void FluidSimulation::computeDensitiesAndPressures()
 void FluidSimulation::computeForces()
 {
     const float h = smoothingRadius_;
+    const float h2 = h * h;
     const std::size_t n = particles_.size();
 
     for (std::size_t i = 0; i < n; ++i)
@@ -816,12 +834,22 @@ void FluidSimulation::computeForces()
 
             const Particle& pj = particles_[j];
             const glm::vec3 rVec = pi.position - pj.position;
-            const float r = glm::length(rVec);
+            const float r2 = glm::dot(rVec, rVec);
 
-            if (r >= h || r < 1e-6f) continue;
+            // Check squared distance first so we skip sqrt for out-of-range neighbors
+            if (r2 >= h2 || r2 < 1e-12f) continue;
 
+            const float r = std::sqrt(r2);
             const glm::vec3 dir = rVec / r;
             const float hr = h - r;
+
+            // Core separation repulsion: in box corners/edges, SPH density drops below restDensity_
+            // so SPH pressure becomes 0. Scaling by restDensity_ (~250 m/s^2) prevents edge clumping.
+            if (r < minSep_)
+            {
+                const float overlap = (minSep_ - r) / minSep_;
+                fPressure += (restDensity_ * 250.0f * overlap) * dir;
+            }
 
             // Symmetric pressure force density (N / m^3) using Spiky gradient
             const float pressureTerm = -particleMass_ * (pi.pressure + pj.pressure) / (2.0f * pj.density);
@@ -845,7 +873,7 @@ void FluidSimulation::computeForces()
 const glm::vec3 accel = (p.force / p.density) + gravity_;
 ```
 
-> **Build & Test Now!** Your block of particles will now collapse as a real liquid dam-break, splash against the opposite wall of the box, and slosh back and forth! (Note: in Debug mode, 1,920 particles with $O(N^2)$ loops may feel a bit slow; **Release** mode or Milestone 5's spatial grid will make it fly!)
+> **Build & Test Now!** Your block of particles will now collapse as a real liquid dam-break, splash against the opposite wall of the box, and slosh back and forth! (Note: in Debug mode, 3,024 particles with $O(N^2)$ loops may feel a bit slow; **Release** mode or Milestone 5's spatial grid will make it fly!)
 
 ---
 
@@ -853,7 +881,7 @@ const glm::vec3 accel = (p.force / p.density) + gravity_;
 
 Right now, `computeDensitiesAndPressures()` and `computeForces()` check every particle against every other particle ($1{,}920^2 \approx 3.7\text{ million}$ checks per substep). Because particles only interact within distance $h$, we can bin them into a 3D grid of cubes of side length $h$ and only check the $3 \times 3 \times 3 = 27$ neighboring cells!
 
-With a `[-1, 1]^3` box and `h = 0.168f`, the grid is only $12 \times 12 \times 12 = 1{,}728$ cells—meaning we don't even need a hash table with collisions; a **flat 3D array** works with zero allocations per frame!
+With a `[-1, 1]^3` box and `h = 0.147f`, the grid is only $14 \times 14 \times 14 = 2{,}744$ cells—meaning we don't even need a hash table with collisions; a **flat 3D array** works with zero allocations per frame!
 
 ### Step 5.1 — Add Grid Storage to `FluidSimulation`
 **File to edit:** `src/FluidSimulation.hpp`
@@ -990,7 +1018,31 @@ for (int dz = -1; dz <= 1; ++dz)
 }
 ```
 
-> **Performance Boost:** With this grid, try increasing `spawnDamBreak()` to `14 x 24 x 16 = 5,376` particles (reducing `spacing` to `0.06f`, `smoothingRadius_` to `0.126f`, and `particleMass_ = 1000.0f * 0.06f * 0.06f * 0.06f = 0.216f`).
+### Step 5.3 — Parallelize Neighbor Loops Across CPU Cores (OpenMP)
+**Files to edit:** `CMakeLists.txt`, `src/FluidSimulation.cpp`
+
+Both `computeDensitiesAndPressures()` and `computeForces()` only write to `particles_[i]` while reading `particles_[j]`, so they can run in parallel across all CPU cores with zero race conditions:
+
+1. In `CMakeLists.txt`, enable OpenMP for MSVC (and GCC/Clang):
+   ```cmake
+   if(MSVC)
+       target_compile_options(fluidsim PRIVATE /W4 /openmp)
+   else()
+       target_compile_options(fluidsim PRIVATE -Wall -Wextra -Wpedantic -fopenmp)
+   endif()
+   ```
+2. In `src/FluidSimulation.cpp`, change the outer `i` loop in `computeDensitiesAndPressures()` and `computeForces()` to a **signed `int`** (MSVC's OpenMP 2.0 rejects unsigned `std::size_t` loop variables!) and add `#pragma omp parallel for`:
+   ```cpp
+   const int n = static_cast<int>(particles_.size());
+
+   #pragma omp parallel for schedule(dynamic, 64)
+   for (int i = 0; i < n; ++i)
+   {
+       // ...
+   }
+   ```
+
+> **Performance Boost:** With the spatial grid + OpenMP enabled in **Release** mode, you can scale `spawnDamBreak()` up to `14 x 24 x 16 = 5,376` particles (setting `spacing = 0.06f`, `particleRadius_ = 0.028f`, `smoothingRadius_ = 0.126f`, `particleMass_ = 0.216f`, `stiffness_ = 55.0f`, `viscosity_ = 2.0f`) while staying smooth.
 
 ---
 
@@ -1008,7 +1060,7 @@ for (int dz = -1; dz <= 1; ++dz)
 ### 7.2 Fresnel Skybox Reflections on Water
 **Files to edit:** `src/ParticleRenderer.hpp`, `src/ParticleRenderer.cpp`, `shaders/particle.frag`
 
-1. Pass `skybox.getCubemapTexture()` into `ParticleRenderer::render(...)`, bind it to `GL_TEXTURE1`, and set `shader.setInt("uSkybox", 1);` + `shader.setMat4("uInvView", glm::inverse(view));`.
+1. Pass `skybox.getCubemapTexture()` into `ParticleRenderer::render(...)`, bind it using `glActiveTexture(GL_TEXTURE1)` + `glBindTexture(GL_TEXTURE_CUBE_MAP, skyboxTexture)` (do **not** pass `GL_TEXTURE1` directly to `glBindTexture`!), and set `shader.setInt("uSkybox", 1);` + `shader.setMat4("uInvView", glm::inverse(view));`. Unbind `GL_TEXTURE_CUBE_MAP` and restore `glActiveTexture(GL_TEXTURE0)` after drawing.
 2. In `shaders/particle.frag`, add `uniform samplerCube uSkybox;` and `uniform mat4 uInvView;`, then blend a Fresnel sky reflection:
 
 ```glsl
@@ -1037,6 +1089,9 @@ color = mix(color, skyColor, 0.45 * fresnel);
 | Particles render as 1-pixel dots | Programmable point size not enabled | `src/main.cpp`: add `glEnable(GL_PROGRAM_POINT_SIZE);`. |
 | Skybox doesn't appear or clips geometry | Wrong depth test or missing `pos.xyww` | `src/Skybox.cpp` (`GL_LEQUAL`) & `shaders/skybox.vert` (`pos.xyww`). |
 | Skybox faces look upside down or show seams | Vertical flip left enabled or seamless filtering off | `src/Skybox.cpp` (`stbi_set_flip_vertically_on_load(false)`) & `src/main.cpp` (`GL_TEXTURE_CUBE_MAP_SEAMLESS`). |
-| Particles explode on frame 1 | `dt` too large, `stiffness_` too high, or `r == 0` division | `src/main.cpp` (`fixedDt = 1/120`, clamp `deltaTime`) & `src/FluidSimulation.cpp` (`r < 1e-6f` guard). |
+| Particles explode on frame 1 or jitter forever | `fixedDt` exceeds CFL limit ($\Delta t \lesssim 0.25\, h / \sqrt{k}$), `viscosity_` too low, or missing `r == 0` guard | `src/main.cpp` (`fixedDt = 1/240`, clamp `deltaTime` & `substeps`), `src/FluidSimulation.hpp` (`stiffness_ = 55`, `viscosity_ = 2.0`), `src/FluidSimulation.cpp` (`p.velocity *= 0.998f`, `r2 < 1e-12f`). |
+| Particles clump along bottom edges/corners | Corner SPH density drops below `restDensity_` so pressure = 0; or `+` wall check tests `position` instead of `velocity` | `src/FluidSimulation.cpp`: add `minSep_` core repulsion scaled by `restDensity_` (`250.0f`), and check `p.velocity[axis] > 0.0f` on `hi` bounds. |
 | Particles clump into a tight ball | Negative pressure not clamped or wrong kernel | `src/FluidSimulation.cpp`: clamp `pressure >= 0.0f` and use Spiky gradient for pressure. |
-| Fluid compresses like gas | `stiffness_` too low for `restDensity_` | `src/FluidSimulation.hpp`: increase `stiffness_` or reduce `fixedDt`. |
+| Fluid compresses like gas | `stiffness_` too low for `restDensity_` | `src/FluidSimulation.hpp`: increase `stiffness_` (while keeping `fixedDt` inside CFL). |
+| Low FPS in Release build | `sqrt` called before `r2` check, single-threaded SPH loops, or `std::cout` every frame | `src/FluidSimulation.cpp` (`r2 >= h2` check + OpenMP `/openmp`), `src/main.cpp` (throttle console prints). |
+| Skybox reflection doesn't work / `GL_INVALID_ENUM` | Passed `GL_TEXTURE1` to `glBindTexture` instead of `glActiveTexture(GL_TEXTURE1)` + `GL_TEXTURE_CUBE_MAP` | `src/ParticleRenderer.cpp`: call `glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_CUBE_MAP, skyboxTexture);`. |

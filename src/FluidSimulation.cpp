@@ -71,6 +71,7 @@ void FluidSimulation::integrateAndCollide(float dt)
         const glm::vec3 accel = (p.force / p.density) + gravity_;
 
         p.velocity += accel * dt;
+        p.velocity *= 0.998f;
         p.position += p.velocity * dt;
 
         for (int axis = 0; axis < 3; ++axis)
@@ -89,11 +90,16 @@ void FluidSimulation::integrateAndCollide(float dt)
             else if (p.position[axis] > hi)
             {
                 p.position[axis] = hi;
-                if (p.position[axis] > 0.0f)
+                if (p.velocity[axis] > 0.0f)
                 {
                     p.velocity[axis] *= -wallRestitution_;
                 }
             }
+        }
+        float speed = glm::length (p.velocity);
+        if (speed > maxSpeed)
+        {
+            p.velocity = (p.velocity / speed) * maxSpeed;
         }
     }
 }
@@ -111,9 +117,10 @@ void FluidSimulation::initKernelCoefficients()
 void FluidSimulation::computeDensitiesAndPressures()
 {
     const float h2 = smoothingRadius_ * smoothingRadius_;
-    const std::size_t n = particles_.size();
+    const int n = static_cast<int>(particles_.size());
 
-    for (std::size_t i = 0; i < n; ++i)
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (int i = 0; i < n; ++i)
     {
         float rho = 0.0f;
         const glm::vec3& posI = particles_[i].position;
@@ -164,9 +171,11 @@ void FluidSimulation::computeDensitiesAndPressures()
 void FluidSimulation::computeForces()
 {
     const float h = smoothingRadius_;
-    const std::size_t n = particles_.size();
+    const float h2 = h * h;
+    const int n = static_cast<int>(particles_.size());
 
-    for (std::size_t i = 0; i < n; ++i)
+    #pragma omp parallel for schedule(dynamic, 64)
+    for (int i = 0; i < n; ++i)
     {
         glm::vec3 fPressure(0.0f);
         glm::vec3 fViscosity(0.0f);
@@ -198,16 +207,26 @@ void FluidSimulation::computeForces()
                     {
                         const std::size_t j = sortedIndices_[k];
                         
-                        if (i == j) continue;
+                        if (i == static_cast<int>(j)) continue;
 
                         const Particle& pj = particles_[j];
                         const glm::vec3 rVec = pi.position - pj.position;
-                        const float r = glm::length(rVec);
+                        const float r2 = glm::dot(rVec, rVec);
+                        if (r2 >= h2 || r2 <= 1e-12f) continue;
+                        const float r = std::sqrt(r2);
 
+                        
                         if (r >= h || r < 1e-6f) continue;
-
+                        
                         const glm::vec3 dir = rVec / r;
                         const float hr = h - r;
+                        
+                        if (r < minSep)
+                        {
+                            // Prevent particles in low-density wall/edge regions from collapsing into eachother
+                            const float overlap = (minSep - r) / minSep;
+                            fPressure += (restDensity_ * 250.0f * overlap) * dir;
+                        }
 
                         // Symmetric pressure force density (N / m^3) using Spiky gradient
                         const float pressureTerm = -particleMass_ * (pi.pressure + pj.pressure) / (2.0f * pj.density);

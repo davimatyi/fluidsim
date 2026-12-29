@@ -40,13 +40,15 @@ private:
     std::vector<int> particleCell_;
 
     float particleRadius_ = 0.028f;
-    float wallRestitution_ = 0.35f;
+    float minSep = 2.0f * particleRadius_;
+    float maxSpeed = 12.0f;
+    float wallRestitution_ = 0.10f;
 
     float smoothingRadius_ = 0.126f;
     float restDensity_ = 1000.0f;
     float particleMass_ = 0.216f;
-    float stiffness_ = 18.0f;
-    float viscosity_ = 0.08f;
+    float stiffness_ = 55.0f;
+    float viscosity_ = 2.0f;
 
     float poly6Coeff_ = 0.0f;
     float spikyGradCoeff_ = 0.0f;
