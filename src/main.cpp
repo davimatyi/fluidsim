@@ -6,11 +6,14 @@
 #include "OrbitCamera.hpp"
 #include "Shader.hpp"
 #include "Skybox.hpp"
+#include "FluidSimulation.hpp"
+#include "ParticleRenderer.hpp"
 
 #include <filesystem>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <algorithm>
 
 namespace
 {
@@ -195,6 +198,7 @@ int main(int argc, char** argv)
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+    glEnable(GL_PROGRAM_POINT_SIZE);
 
     Shader boxShader;
     if (!boxShader.loadFromFiles(resolveShaderPath("box.vert"), resolveShaderPath("box.frag")))
@@ -208,6 +212,20 @@ int main(int argc, char** argv)
     // 2x2x2 container box centered at origin: [-1, 1]^3
     BoxRenderer boxRenderer(glm::vec3(1.0f, 1.0f, 1.0f));
     boxRenderer.init();
+
+    Shader particleShader;
+    if (!particleShader.loadFromFiles(resolveShaderPath("particle.vert"), resolveShaderPath("particle.frag")))
+    {
+        std::cerr << "Failed to load particle shaders\n";
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    FluidSimulation fluidSim(boxRenderer.getMinBounds(), boxRenderer.getMaxBounds());
+
+    ParticleRenderer particleRenderer;
+    particleRenderer.init(fluidSim.getParticles().size());
 
     Shader skyboxShader;
     if (!skyboxShader.loadFromFiles(resolveShaderPath("skybox.vert"), resolveShaderPath("skybox.frag")))
@@ -231,13 +249,20 @@ int main(int argc, char** argv)
 
     double previousTime = glfwGetTime();
     int frameCount = 0;
+    constexpr float fixedDt = 1.0f / 120.f;
+    float accumulator = 0.0f;
 
     while (!glfwWindowShouldClose(window))
     {
         const double currentTime = glfwGetTime();
         const float deltaTime = static_cast<float>(currentTime - previousTime);
         previousTime = currentTime;
-        (void)deltaTime; // Hook your fluid simulation step(deltaTime) here
+        accumulator += std::min(deltaTime, 0.05f);
+        while(accumulator >= fixedDt)
+        {
+            fluidSim.step(fixedDt);
+            accumulator -= fixedDt;
+        }
 
         glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -247,6 +272,14 @@ int main(int argc, char** argv)
         const glm::mat4 projection = state.camera.getProjectionMatrix(aspectRatio);
 
         boxRenderer.render(boxShader, view, projection);
+        particleRenderer.render(
+            particleShader,
+            fluidSim.getParticles(),
+            fluidSim.getParticleRadius(),
+            view,
+            projection,
+            state.height
+        );
         skybox.render(skyboxShader, view, projection);
 
         // Hook your fluid particle / surface rendering here
