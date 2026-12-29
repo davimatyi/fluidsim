@@ -26,6 +26,8 @@ struct AppState
     bool panning = false;
     double lastMouseX = 0.0;
     double lastMouseY = 0.0;
+    bool paused = false;
+    FluidSimulation* fluidSim = nullptr;
 };
 
 void framebufferSizeCallback(GLFWwindow* window, int width, int height)
@@ -93,13 +95,26 @@ void keyCallback(GLFWwindow* window, int key, int /*scancode*/, int action, int 
     if (action != GLFW_PRESS) return;
 
     auto* state = static_cast<AppState*>(glfwGetWindowUserPointer(window));
-    if (key == GLFW_KEY_ESCAPE)
+    if (state)
     {
-        glfwSetWindowShouldClose(window, GLFW_TRUE);
-    }
-    else if (key == GLFW_KEY_R && state)
-    {
-        state->camera.reset();
+        switch (key)
+        {
+            case GLFW_KEY_ESCAPE:
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+                break;
+            case GLFW_KEY_R:
+                state->camera.reset();
+                break;
+            case GLFW_KEY_SPACE:
+                state->paused = !state->paused;
+                break;
+            case GLFW_KEY_BACKSPACE:
+                state->fluidSim->reset();
+                break;
+            case GLFW_KEY_G:
+                //TODO flip gravity
+                break;
+        }
     }
 }
 
@@ -223,6 +238,7 @@ int main(int argc, char** argv)
     }
 
     FluidSimulation fluidSim(boxRenderer.getMinBounds(), boxRenderer.getMaxBounds());
+    state.fluidSim = &fluidSim;
 
     ParticleRenderer particleRenderer;
     particleRenderer.init(fluidSim.getParticles().size());
@@ -278,7 +294,8 @@ int main(int argc, char** argv)
             fluidSim.getParticleRadius(),
             view,
             projection,
-            state.height
+            state.height,
+            skybox.getCubemapTexture()
         );
         skybox.render(skyboxShader, view, projection);
 

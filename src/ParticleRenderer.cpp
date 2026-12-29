@@ -53,7 +53,8 @@ void ParticleRenderer::render(
     float particleRadius,
     const glm::mat4& view,
     const glm::mat4& projection,
-    int viewportHeight)
+    int viewportHeight,
+    GLuint skyboxTexture)
 {
     if (particles.empty() || vao_ == 0) return;
 
@@ -78,8 +79,11 @@ void ParticleRenderer::render(
     shader.setMat4("uProjection", projection);
     shader.setFloat("uParticleRadius", particleRadius);
     shader.setFloat("uViewportHeight", static_cast<float>(viewportHeight));
+    shader.setInt("uSkybox", 1);
+    shader.setMat4("uInvView", glm::inverse(view));
 
     glBindVertexArray(vao_);
+    glBindTexture(GL_TEXTURE1, skyboxTexture);
     glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(count));
     glBindVertexArray(0);
 }

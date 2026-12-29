@@ -24,7 +24,8 @@ public:
         float particleRadius,
         const glm::mat4& view,
         const glm::mat4& projection,
-        int viewportHeight
+        int viewportHeight,
+        GLuint skyboxTexture = 0
     );
 
 private:
